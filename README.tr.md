@@ -231,6 +231,20 @@ pip install paho-mqtt && python3 interop/check.py       # Mosquitto ve Paho; mos
 
 İkincisi, QoS 2 ile 400 sayı giderken Mosquitto'yu kapatıp açar ve her birinin sırayla, tam bir kez ulaştığını denetler. Ayrıca kuyruğa mesaj yazan bir programı altı kez aniden öldürür ve hiçbir mesajın kaybolmadığını denetler.
 
+## Diğer istemcilerle karşılaştırma
+
+| | iyi-mqtt | Paho (Go) | Paho (Python) |
+|---|---|---|---|
+| MQTT 3.1.1, QoS 0, 1 ve 2 | var | var | var |
+| MQTT 5.0 | var, [üç parçası](#henüz-yapamadıkları) eksik | ayrı bir pakette, `paho.golang` | var |
+| TLS, parola, son söz | var | var | var |
+| WebSocket | var | var | var |
+| Kendiliğinden yeniden bağlanma | var | var | var |
+| Onaylanmamış mesajı diskte saklama | var, `queue` ile gidenler | var | yok, yalnızca bellekte |
+| Gerçek projelerde kullanım | henüz yok | yıllardır | yıllardır |
+
+29 Aralık 2026 itibarıyla. Düzeltmeler memnuniyetle karşılanır.
+
 ## Hız
 
 Saniyedeki 100 baytlık mesaj sayısı; Mosquitto aynı 2 çekirdekli Linux makinede, beş ölçümün ortancası (Python için üç):
@@ -241,6 +255,8 @@ Saniyedeki 100 baytlık mesaj sayısı; Mosquitto aynı 2 çekirdekli Linux maki
 | QoS 1, 50'si aynı anda | 151.000 | 48.000 | 10.100 |
 | QoS 0, gönderip alma | 200.300 | 111.500 | 17.800 |
 | Bellek | 14 MB | 14 MB | 116 MB |
+
+*Tek tek*: sıradaki mesaj, broker'ın onayı gelince gönderilir. *50'si aynı anda*: bunu elli görev yan yana yapar. *Gönderip alma*: mesajın ikinci bir istemciye ulaşması da sayılır.
 
 MQTT 5.0 ile hız yaklaşık aynıydı. Dosyadan geçen kuyrukta hız saniyede 6.200 mesajdı; yavaş diskte çok daha az olur.
 

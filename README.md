@@ -231,6 +231,20 @@ pip install paho-mqtt && python3 interop/check.py       # Mosquitto and Paho; ne
 
 The second one switches Mosquitto off and on while 400 numbers go through at QoS 2, and checks that each arrives once and in order. It also kills a program that queues messages six times without warning, and checks that none is lost.
 
+## Compared with other clients
+
+| | iyi-mqtt | Paho for Go | Paho for Python |
+|---|---|---|---|
+| MQTT 3.1.1, QoS 0, 1 and 2 | yes | yes | yes |
+| MQTT 5.0 | yes, but for [three parts](#what-it-does-not-do-yet) | in a package of its own, `paho.golang` | yes |
+| TLS, passwords, a last word | yes | yes | yes |
+| WebSocket | yes | yes | yes |
+| Connects again by itself | yes | yes | yes |
+| Keeps unconfirmed messages on disk | yes, those of `queue` | yes | no, in memory only |
+| Used in real projects | not yet | for years | for years |
+
+As of 29 December 2026. Corrections are welcome.
+
 ## Speed
 
 Messages of 100 bytes a second, with Mosquitto on the same 2-core Linux machine, the middle of five runs (three for Python):
@@ -241,6 +255,8 @@ Messages of 100 bytes a second, with Mosquitto on the same 2-core Linux machine,
 | QoS 1, fifty at a time | 151 000 | 48 000 | 10 100 |
 | QoS 0, sent and received | 200 300 | 111 500 | 17 800 |
 | Memory | 14 MB | 14 MB | 116 MB |
+
+*One at a time* waits for the broker's answer before the next message. *Fifty at a time* has fifty tasks do that side by side. *Sent and received* counts messages that have also arrived at a second client.
 
 Over MQTT 5.0 iyi-mqtt was about as fast. Messages queued through a file went at 6 200 a second there; on a slow disk it is far less.
 
