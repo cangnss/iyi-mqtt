@@ -1,0 +1,253 @@
+# The outbox: what is in the file after everything that can go wrong with it.
+module test/outbox_test
+
+import std/file::{File}
+import std/int
+import std/random::{Random}
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+import client::{MqttClient}
+import outbox::{MqttOutbox}
+import packets::{ErrorKind, Message, MqttError, Publish, Version, ack_packet, AckKind, packet_size, read_packet}
+import props::{Properties}
+import stream::{TcpDialer}
+
+def note(text : String, qos : Int32 = 1) : Message
+  Message.new("t", Bytes.new(text.bytesize) { |i| text.byte_at(i) }, qos)
+end
+
+def texts(outbox : MqttOutbox) : Array(String)
+  outbox.after(0_i64, 1000000).map { |_, message| message.text }
+end
+
+def with_file(&block : String -> _) : Nil
+  path = File.tempfile("outbox")
+  block.call(path)
+  ["", ".lock", ".new"].each { |end_of_name| File.delete(path + end_of_name) if File.file?(path + end_of_name) }
+end
+
+def reopened(path : String) : MqttOutbox
+  outbox = MqttOutbox.new(path)
+  outbox.open.or_panic
+  outbox
+end
+
+test "keeps what is not done, whole and in order" do
+  with_file do |path|
+    outbox = reopened(path)
+    3.times { |i| outbox.add(note("n#{i}")).or_panic }
+    full = Message.new("ölçüm/€", Bytes.new(300) { |i| (i % 256).to_u8 }, 2, true, Properties.new(content_type: "x", user: [{"a", "b"}]))
+    outbox.add(full).or_panic
+    outbox.done(2_i64).or_panic
+    outbox.close
+    again = reopened(path)
+    assert_eq 3, again.size
+    left = again.after(0_i64, 10)
+    assert_eq [1_i64, 3_i64, 4_i64], left.map { |number, _| number }
+    back = left[2][1]
+    assert back.payload == full.payload && back.topic == "ölçüm/€" && back.qos == 2 && back.retained, "as it was"
+    assert_eq "b", (properties = back.properties) ? properties.user("a") : nil
+    # Numbers are not given twice.
+    assert_eq 5_i64, again.add(note("x")).or_panic
+    again.close
+  end
+end
+
+test "drops what a power cut left half written, and nothing before it" do
+  with_file do |path|
+    outbox = reopened(path)
+    5.times { |i| outbox.add(note("n#{i}")).or_panic }
+    outbox.close
+    whole = File.read(path)
+    record = whole.bytesize // 5
+    (0..whole.bytesize).each do |cut|
+      File.write(path, String.new(Array(UInt8).new(cut) { |i| whole.byte_at(i) }))
+      again = reopened(path)
+      assert_eq cut // record, again.size, "cut at #{cut}"
+      # And it goes on from there.
+      again.add(note("new")).or_panic
+      again.close
+      after = reopened(path)
+      assert_eq "new", texts(after)[-1]
+      after.close
+    end
+  end
+end
+
+test "drops a record that was changed, and what follows it" do
+  with_file do |path|
+    outbox = reopened(path)
+    5.times { |i| outbox.add(note("n#{i}")).or_panic }
+    outbox.close
+    text = File.read(path)
+    bytes = Array(UInt8).new(text.bytesize) { |i| text.byte_at(i) }
+    # The last byte of the third.
+    at = bytes.size // 5 * 3 - 1
+    bytes[at] = bytes[at] ^ 1_u8
+    File.write(path, String.new(bytes))
+    again = reopened(path)
+    assert_eq ["n0", "n1"], texts(again)
+    again.close
+  end
+end
+
+test "opens any file at all without a panic" do
+  random = Random.new(3_u64)
+  with_file do |path|
+    300.times do
+      File.write(path, String.new(Array(UInt8).new(random.rand(200)) { |_| random.rand(3) == 0 ? random.rand(256).to_u8 : 0_u8 }))
+      reopened(path).close
+    end
+  end
+end
+
+test "is for one program at a time, and says what is wrong with a path" do
+  with_file do |path|
+    first = reopened(path)
+    error = assert_error(MqttError) { MqttOutbox.new(path).open }
+    assert_eq ErrorKind::Storage, error.kind
+    assert_includes error.message, "in use"
+    first.close
+    reopened(path).close
+  end
+  assert_eq ErrorKind::Storage, assert_error(MqttError) { MqttOutbox.new("/nowhere/at/all").open }.kind
+end
+
+test "does not grow with what is done" do
+  with_file do |path|
+    outbox = reopened(path)
+    big = note("x" * 10000)
+    1000.times { |i| outbox.done(outbox.add(big).or_panic).or_panic }
+    outbox.add(note("last")).or_panic
+    assert File.size(path) < 3000000_i64, "#{File.size(path)} bytes"
+    outbox.close
+    again = reopened(path)
+    assert_eq ["last"], texts(again)
+    again.close
+  end
+end
+
+test "takes no more than it was told" do
+  outbox = MqttOutbox.new(max: 2)
+  2.times { outbox.add(note("x")).or_panic }
+  assert_eq ErrorKind::Full, assert_error(MqttError) { outbox.add(note("x")) }.kind
+  assert_panics("no use") { MqttOutbox.new(max: 0) }
+end
+
+# A broker that takes messages, answers all but every *lose*th by hanging up,
+# and gathers them.
+def with_broker(got : Array(String), lose : Int32, &block : Int32 -> _) : Nil
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  seen = 0
+  group do |g|
+    g.spawn(unit: :same) do
+      until listener.closed?
+        socket = listener.accept
+        break unless socket.is_a?(IyiSocket)
+        buffer = Bytes.new(65536)
+        filled = 0
+        alive = true
+        while alive
+          read = socket.read(buffer[filled, buffer.size - filled])
+          break if !read.is_a?(Int32) || read == 0
+          filled += read
+          while (size = packet_size_of(buffer, filled)) > 0 && alive
+            packet = Bytes.new(size) { |i| buffer[i] }
+            (filled - size).times { |i| buffer[i] = buffer[i + size] }
+            filled -= size
+            if packet[0] == 0x10_u8
+              socket.write(Bytes.new(4) { |i| i == 0 ? 0x20_u8 : i == 1 ? 2_u8 : 0_u8 })
+            elsif packet[0] >> 4 == 3_u8
+              seen += 1
+              message = read_packet(packet).or_panic
+              if message.is_a?(Publish)
+                got << message.message.text
+                if lose > 0 && seen % lose == 0
+                  alive = false
+                  # What was confirmed must still arrive, so it only stops
+                  # talking, and hangs up when the client has.
+                  socket.close_write
+                  while (rest = socket.read(4096)).is_a?(String) && rest != ""
+                  end
+                else
+                  socket.write(ack_packet(AckKind::Puback, message.id))
+                end
+              end
+            end
+          end
+        end
+        socket.close
+      end
+      0
+    end
+    block.call(listener.local_port)
+    listener.close
+    0
+  end
+end
+
+def packet_size_of(buffer : Bytes, filled : Int32) : Int32
+  return 0 if filled < 2
+  # The hello and the goodbye are no packets of a broker.
+  first = buffer[0]
+  buffer[0] = 0x30_u8
+  size = packet_size(buffer, filled).or_panic
+  buffer[0] = first
+  size.nil? || size > filled ? 0 : size
+end
+
+test "sends what is queued in order, and through every lost connection" do
+  got = [] of String
+  with_broker(got, 7) do |port|
+    MqttClient.open("127.0.0.1", port, max_pause_ms: 5, timeout_ms: 20000) do |client|
+      200.times { |i| client.queue("t", i.to_s).or_panic }
+      assert_eq true, client.flush(20000)
+      assert_eq 0, client.outbox.size
+    end.or_panic
+  end
+  # Those that were not confirmed came again; the first of each in order.
+  assert_eq Array(String).new(200) { |i| i.to_s }, got.uniq
+end
+
+test "starts without a broker, and sends what an earlier run left" do
+  with_file do |path|
+    listener = IyiSocket.listen("127.0.0.1", 0)
+    nobody = listener.local_port
+    listener.close
+    2.times do |run|
+      lost = 0
+      client = MqttClient.new(TcpDialer.new("127.0.0.1", nobody), outbox: MqttOutbox.new(path), start_offline: true, max_pause_ms: 20)
+      client.on_change = ->(why : MqttError?) { lost += 1 unless why.nil?; nil }
+      client.run do |open|
+        3.times { |i| open.queue("t", "#{run}.#{i}").or_panic }
+        sleep(60)
+        assert !open.connected?, "nobody there"
+        assert_eq ErrorKind::Timeout, assert_error(MqttError) { open.publish("t", "x", qos: 1, timeout_ms: 20) }.kind
+      end.or_panic
+      assert lost > 0, "it said so"
+    end
+    got = [] of String
+    with_broker(got, 0) do |port|
+      client = MqttClient.new(TcpDialer.new("127.0.0.1", port), outbox: MqttOutbox.new(path), start_offline: true)
+      client.run { |open| assert_eq true, open.flush(5000) }.or_panic
+    end
+    assert_eq ["0.0", "0.1", "0.2", "1.0", "1.1", "1.2"], got
+    left = reopened(path)
+    assert_eq 0, left.size
+    left.close
+  end
+end
+
+test "queues nothing that could not be sent" do
+  got = [] of String
+  with_broker(got, 0) do |port|
+    MqttClient.open("127.0.0.1", port) do |client|
+      assert_eq ErrorKind::Invalid, assert_error(MqttError) { client.queue("t", "x", qos: 0) }.kind
+      assert_eq ErrorKind::Invalid, assert_error(MqttError) { client.queue("t/#", "x") }.kind
+      # The end of the block waits for this one.
+      client.queue("t", "last").or_panic
+    end.or_panic
+  end
+  assert_eq ["last"], got
+end

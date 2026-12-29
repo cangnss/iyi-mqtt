@@ -12,9 +12,11 @@ import std/text
 import std/tls::{TlsConfig, TlsIdentity}
 import std/x509::{Certificate}
 import client::{MqttClient}
-import packets::{MqttError}
+import packets::{Message, MqttError, Version}
+import outbox::{MqttOutbox}
 import stream::{Dialer, TcpDialer}
 import tls::{TlsDialer}
+import web::{WebDialer}
 
 USAGE = "usage: mqtt pub TOPIC TEXT [options]\n" +
         "       mqtt sub FILTER [options]\n" +
@@ -48,6 +50,9 @@ certificate = ""
 key = ""
 use_tls = false
 retain = false
+five = false
+web = ""
+outbox = ""
 help = false
 
 options = OptionParser.new
@@ -63,6 +68,9 @@ options.on("--tls", "encrypt the connection") { use_tls = true }
 options.on("--ca FILE", "trust the certificates in this PEM file, not the system's") { |v| ca = v }
 options.on("--cert FILE", "this client's certificate, PEM") { |v| certificate = v }
 options.on("--key FILE", "this client's private key, PEM") { |v| key = v }
+options.on("--v5", "speak MQTT 5 instead of 3.1.1") { five = true }
+options.on("--web PATH", "through a WebSocket at this path, such as /mqtt") { |v| web = v }
+options.on("--outbox FILE", "pub: keep the message here until the broker has it, and send what is left from before") { |v| outbox = v }
 options.on("-h", "--help", "print this") { help = true }
 options.invalid_option { |flag| stop("unknown option #{flag}") }
 options.missing_option { |flag| stop("#{flag} needs a value") }
@@ -94,14 +102,22 @@ if use_tls
 else
   dialer = TcpDialer.new(host, port_number)
 end
-client = MqttClient.new(dialer, client_id: id == "" ? nil : id, username: user == "" ? nil : user, password: user == "" ? nil : ENV["MQTT_PASSWORD"]?)
+stop("--web is a path that starts with /") if web != "" && !web.starts_with?("/")
+stop("--outbox is for pub with --qos 1 or 2") if outbox != "" && (words[0] != "pub" || level == 0)
+dialer = WebDialer.new(dialer, web) if web != ""
+client = MqttClient.new(dialer, version: five ? Version::V5 : Version::V311, outbox: outbox == "" ? MqttOutbox.new : MqttOutbox.new(outbox), client_id: id == "" ? nil : id, username: user == "" ? nil : user, password: user == "" ? nil : ENV["MQTT_PASSWORD"]?)
+client.on_refused = ->(message : Message, why : MqttError) { STDERR.puts "#{message.topic}: #{why.message}"; nil }
 client.on_change = ->(why : MqttError?) { STDERR.puts(why.nil? ? "mqtt: connected again" : why.message); nil }
 failure = nil.as(String?)
 case words[0]
 when "pub"
   stop("pub takes TOPIC TEXT") if words.size != 3
   problem = client.run do |open|
-    sent = open.publish(words[1], words[2], qos: level, retain: retain)
+    if outbox == ""
+      sent = open.publish(words[1], words[2], qos: level, retain: retain)
+    else
+      sent = open.queue(words[1], words[2], qos: level, retain: retain)
+    end
     failure = sent.message if sent.is_a?(::Error)
   end
 when "sub"

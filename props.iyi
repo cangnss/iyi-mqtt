@@ -1,0 +1,244 @@
+# What MQTT 5 adds to its packets: a list of numbered properties, each with a
+# type of its own (section 2.2.2 of the standard).
+module props
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+
+pub SESSION_EXPIRY   = 0x11
+pub SERVER_KEEPALIVE = 0x13
+pub REASON_STRING    = 0x1F
+pub RECEIVE_MAXIMUM  = 0x21
+pub MAXIMUM_QOS      = 0x24
+pub RETAIN_AVAILABLE = 0x25
+pub MAXIMUM_PACKET   = 0x27
+
+TEXT_PAYLOAD   = 0x01
+EXPIRY         = 0x02
+CONTENT_TYPE   = 0x03
+RESPONSE_TOPIC = 0x08
+CORRELATION    = 0x09
+SUBSCRIPTION   = 0x0B
+TOPIC_ALIAS    = 0x23
+USER           = 0x26
+
+# What goes with a message of MQTT 5 beside its payload. All of it may be
+# left out, and none of it is sent over MQTT 3.1.1.
+pub struct Properties
+  # What the payload is, such as `application/json`.
+  getter content_type : String?
+  # The payload is UTF-8 text, and brokers may check that.
+  getter text : Bool
+  # In how many seconds the broker is to throw the message away if it could
+  # not deliver it.
+  getter expiry : Int64?
+  # For questions: where the answer is to go, and what is to come back with
+  # it, so that it finds its question.
+  getter response_topic : String?
+  getter correlation : Bytes?
+  # Names and values of the program's own.
+  getter user : Array(Tuple(String, String))
+
+  def initialize(*, @content_type : String? = nil, @text : Bool = false, @expiry : Int64? = nil, @response_topic : String? = nil, @correlation : Bytes? = nil, @user : Array(Tuple(String, String)) = [] of Tuple(String, String))
+  end
+
+  # The first value with this name, or nil.
+  def user(name : String) : String?
+    @user.each { |key, value| return value if key == name }
+    nil
+  end
+end
+
+# The properties of one packet, as they came.
+pub class Found
+  getter numbers : Hash(Int32, Int64)
+  getter texts : Hash(Int32, String)
+  getter data : Hash(Int32, Bytes)
+  getter user : Array(Tuple(String, String))
+
+  def initialize
+    @numbers = {} of Int32 => Int64
+    @texts = {} of Int32 => String
+    @data = {} of Int32 => Bytes
+    @user = [] of Tuple(String, String)
+  end
+
+  def number(id : Int32, otherwise : Int32) : Int32
+    value = @numbers[id]?
+    return otherwise if value.nil?
+    value > 2147483647_i64 ? 2147483647 : value.to_i32
+  end
+
+  # Why the broker did what it did, in its own words, or "".
+  def reason : String
+    @texts[REASON_STRING]? || ""
+  end
+
+  # Those of a message.
+  def of_message : Properties
+    Properties.new(content_type: @texts[CONTENT_TYPE]?, text: @numbers[TEXT_PAYLOAD]? == 1_i64, expiry: @numbers[EXPIRY]?,
+      response_topic: @texts[RESPONSE_TOPIC]?, correlation: @data[CORRELATION]?, user: @user)
+  end
+
+  # Whether the message came with a number in place of its topic, which this
+  # client never allows.
+  def alias? : Bool
+    @numbers.has_key?(TOPIC_ALIAS)
+  end
+end
+
+# A length of one to four bytes, seven bits each, the lowest first.
+pub def length_bytes(size : Int32) : Array(UInt8)
+  bytes = [] of UInt8
+  left = size
+  loop do
+    digit = left % 128
+    left = left // 128
+    bytes << (left > 0 ? digit | 128 : digit).to_u8
+    break if left == 0
+  end
+  bytes
+end
+
+def big_endian(value : Int64, size : Int32) : Array(UInt8)
+  Array(UInt8).new(size) { |i| ((value >> (8 * (size - 1 - i))) & 0xFF).to_u8 }
+end
+
+def counted(bytes : Array(UInt8)) : Array(UInt8)
+  big_endian(bytes.size.to_i64, 2) + bytes
+end
+
+def bytes_of(text : String) : Array(UInt8)
+  Array(UInt8).new(text.bytesize) { |i| text.byte_at(i) }
+end
+
+# A list of number properties, with its length before it.
+pub def pack_numbers(pairs : Array(Tuple(Int32, Int64))) : Array(UInt8)
+  body = [] of UInt8
+  pairs.each do |id, value|
+    body << id.to_u8
+    body.concat(big_endian(value, type_of(id) == Kind::Two ? 2 : type_of(id) == Kind::Four ? 4 : 1))
+  end
+  length_bytes(body.size) + body
+end
+
+# A message's properties, with their length before them.
+pub def pack_message(properties : Properties) : Array(UInt8)
+  body = [] of UInt8
+  if properties.text
+    body << TEXT_PAYLOAD.to_u8
+    body << 1_u8
+  end
+  if (expiry = properties.expiry)
+    body << EXPIRY.to_u8
+    body.concat(big_endian(expiry, 4))
+  end
+  [{CONTENT_TYPE, properties.content_type}, {RESPONSE_TOPIC, properties.response_topic}].each do |id, text|
+    next if text.nil?
+    body << id.to_u8
+    body.concat(counted(bytes_of(text)))
+  end
+  if (correlation = properties.correlation)
+    body << CORRELATION.to_u8
+    body.concat(counted(correlation.to_a))
+  end
+  properties.user.each do |name, value|
+    body << USER.to_u8
+    body.concat(counted(bytes_of(name)))
+    body.concat(counted(bytes_of(value)))
+  end
+  length_bytes(body.size) + body
+end
+
+enum Kind
+  One
+  Two
+  Four
+  Length
+  Text
+  Data
+  Pair
+  Unknown
+end
+
+def type_of(id : Int32) : Kind
+  case id
+  when 0x01, 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A then Kind::One
+  when 0x13, 0x21, 0x22, 0x23                         then Kind::Two
+  when 0x02, 0x11, 0x18, 0x27                         then Kind::Four
+  when 0x0B                                           then Kind::Length
+  when 0x03, 0x08, 0x12, 0x15, 0x1A, 0x1C, 0x1F       then Kind::Text
+  when 0x09, 0x16                                     then Kind::Data
+  when 0x26                                           then Kind::Pair
+  else                                                     Kind::Unknown
+  end
+end
+
+# Reads the list that starts at *start*, and answers it with where it ends;
+# nil when it is not one.
+pub def unpack(bytes : Bytes, start : Int32) : Tuple(Found, Int32)?
+  found = Found.new
+  size = 0
+  scale = 1
+  index = start
+  loop do
+    return nil if index >= bytes.size || index - start > 3
+    digit = bytes[index].to_i32
+    index += 1
+    size += (digit & 127) * scale
+    scale *= 128
+    break if digit < 128
+  end
+  finish = index + size
+  return nil if finish > bytes.size
+  while index < finish
+    id = bytes[index].to_i32
+    index += 1
+    kind = type_of(id)
+    case kind
+    in Kind::One, Kind::Two, Kind::Four
+      width = kind == Kind::One ? 1 : kind == Kind::Two ? 2 : 4
+      return nil if index + width > finish || found.numbers.has_key?(id)
+      value = 0_i64
+      width.times { |i| value = value * 256_i64 + bytes[index + i].to_i64 }
+      found.numbers[id] = value
+      index += width
+    in Kind::Length
+      # Which subscription a message is for; nobody here asked to know.
+      count = 0
+      loop do
+        return nil if index >= finish || count > 3
+        index += 1
+        count += 1
+        break if bytes[index - 1] < 128_u8
+      end
+    in Kind::Text
+      piece = piece_at(bytes, index, finish)
+      return nil if piece.nil? || found.texts.has_key?(id)
+      found.texts[id] = String.new(piece.to_a)
+      index += 2 + piece.size
+    in Kind::Data
+      piece = piece_at(bytes, index, finish)
+      return nil if piece.nil? || found.data.has_key?(id)
+      found.data[id] = Bytes.new(piece.size) { |i| piece[i] }
+      index += 2 + piece.size
+    in Kind::Pair
+      name = piece_at(bytes, index, finish)
+      return nil if name.nil?
+      index += 2 + name.size
+      value = piece_at(bytes, index, finish)
+      return nil if value.nil?
+      index += 2 + value.size
+      found.user << {String.new(name.to_a), String.new(value.to_a)}
+    in Kind::Unknown then return nil
+    end
+  end
+  {found, finish}
+end
+
+def piece_at(bytes : Bytes, index : Int32, finish : Int32) : Bytes?
+  return nil if index + 2 > finish
+  size = bytes[index].to_i32 * 256 + bytes[index + 1].to_i32
+  index + 2 + size > finish ? nil : bytes[index + 2, size]
+end

@@ -1,0 +1,259 @@
+# MQTT 5.0: its packets against the standard, and the client against a broker
+# written by hand.
+module test/five_test
+
+import std/int
+import std/random::{Random}
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+import client::{MqttClient}
+import packets::{Ack, AckKind, Connack, ErrorKind, Goodbye, Message, MqttError, Publish, Version, connect_packet, publish_packet}
+import packets::{read_packet, subscribe_packet, unsubscribe_packet}
+import props::{Properties, unpack}
+
+V5 = Version::V5
+
+def bytes(hex : String) : Bytes
+  Bytes.new(hex.size // 2) { |i| hex[i * 2, 2].to_i(16).to_u8 }
+end
+
+def said(text : String) : Bytes
+  Bytes.new(text.bytesize) { |i| text.byte_at(i) }
+end
+
+# What a broker written by hand says and hears over one connection.
+class Talk
+  @socket : IyiSocket
+
+  def initialize(@socket : IyiSocket)
+  end
+
+  def hear : String?
+    head = take(2)
+    return nil if head.nil?
+    rest = head[1] == 0_u8 ? Bytes.new(0) : take(head[1].to_i32)
+    rest.nil? ? nil : head.hexstring + rest.hexstring
+  end
+
+  private def take(size : Int32) : Bytes?
+    bytes = Bytes.new(size)
+    filled = 0
+    while filled < size
+      got = @socket.read(bytes[filled, size - filled])
+      return nil if !got.is_a?(Int32) || got == 0
+      filled += got
+    end
+    bytes
+  end
+
+  # Whether nothing more comes for *ms*.
+  def silent?(ms : Int32) : Bool
+    @socket.read_timeout_ms = ms
+    got = @socket.read(Bytes.new(1))
+    @socket.read_timeout_ms = nil
+    !got.is_a?(Int32)
+  end
+
+  def say(hex : String) : Nil
+    @socket.write(bytes(hex))
+  end
+end
+
+# A client over MQTT 5 with *broker* at the other end, once for every
+# connection.
+def with_broker(broker : Proc(Talk, Int32, Nil), &block : MqttClient -> _) : Nil
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) do
+      count = 0
+      until listener.closed?
+        socket = listener.accept
+        break unless socket.is_a?(IyiSocket)
+        count += 1
+        broker.call(Talk.new(socket), count)
+        socket.close unless socket.closed?
+      end
+      0
+    end
+    MqttClient.open("127.0.0.1", listener.local_port, client_id: "a", version: V5, timeout_ms: 1000, max_pause_ms: 50, &block).or_panic
+    listener.close
+    0
+  end
+end
+
+test "says hello" do
+  packet = connect_packet("a", true, 60, nil, nil, nil, V5, session_expiry: 0_i64, receive_maximum: 1000, max_packet: 65536).or_panic
+  assert_eq "101b00044d5154540502003c0d11000000002103e82700010000000161", packet.hexstring
+end
+
+test "carries every property of a message there and back" do
+  properties = Properties.new(content_type: "text/plain", text: true, expiry: 3600_i64, response_topic: "answers/7", correlation: bytes("00ff"),
+    user: [{"line", "3"}, {"line", "4"}, {"ölçü", "°C"}])
+  packet = publish_packet(Message.new("a/b", said("hi"), 2, true, properties), 300, false, V5).or_panic
+  read = read_packet(packet, V5).or_panic.as(Publish)
+  assert_eq 300, read.id
+  assert_eq "hi", read.message.text
+  back = read.message.properties || Properties.new
+  assert_eq "text/plain", back.content_type
+  assert back.text, "text"
+  assert_eq 3600_i64, back.expiry
+  assert_eq "answers/7", back.response_topic
+  assert_eq "00ff", (back.correlation || Bytes.new(0)).hexstring
+  assert_eq properties.user, back.user
+  assert_eq "3", back.user("line")
+  assert_eq nil, back.user("none")
+end
+
+test "makes the bytes the standard asks for" do
+  assert_eq "3006000161006869", publish_packet(Message.new("a", said("hi")), 0, false, V5).or_panic.hexstring
+  assert_eq "300b0001610502000000016869", publish_packet(Message.new("a", said("hi"), properties: Properties.new(expiry: 1_i64)), 0, false, V5).or_panic.hexstring
+  assert_eq "8207000a0000016126", subscribe_packet(10, "a", 2, V5, no_local: true, no_retained: true).or_panic.hexstring
+  assert_eq "a206000a00000161", unsubscribe_packet(10, "a", V5).or_panic.hexstring
+end
+
+test "refuses properties that cannot be" do
+  [Properties.new(content_type: "a\0"), Properties.new(response_topic: "a/#"), Properties.new(expiry: -1_i64), Properties.new(expiry: 4294967296_i64),
+   Properties.new(correlation: Bytes.new(65536)), Properties.new(user: [{"a", "\0"}])].each do |properties|
+    assert_error(MqttError) { publish_packet(Message.new("a", said("x"), properties: properties), 0, false, V5) }
+  end
+end
+
+test "reads the broker's answers" do
+  hello = read_packet(bytes("20080100052100142400"), V5).or_panic.as(Connack)
+  assert hello.session_present, "a session"
+  assert_eq 20, (found = hello.found) ? found.number(0x21, 0) : -1
+  ack = read_packet(bytes("4009000787051f00026e6f"), V5).or_panic.as(Ack)
+  assert_eq [7, 0x87], [ack.id, ack.code]
+  assert_eq "no", ack.reason
+  assert_eq 0x10, read_packet(bytes("4003000710"), V5).or_panic.as(Ack).code
+  assert_eq 0x8F, read_packet(bytes("90040007008f"), V5).or_panic.as(Ack).code
+  assert_eq 0x11, read_packet(bytes("b00400070011"), V5).or_panic.as(Ack).code
+  bye = read_packet(bytes("e0018e"), V5).or_panic.as(Goodbye)
+  assert_eq 0x8E, bye.code
+  assert_eq 0, read_packet(bytes("e000"), V5).or_panic.as(Goodbye).code
+end
+
+test "refuses what is not MQTT 5" do
+  ["2003000001", "20020200", "400400070009", "4005000700021f", "9003000700", "90050007000000", "3004000161", "300600016103230001",
+   "3006000161027f00", "30080001610401000100", "f000", "e0020080"].each do |hex|
+    size = (hex.size // 2 - 2).to_s(16).rjust(2, '0')
+    assert_eq ErrorKind::Protocol, assert_error(MqttError) { read_packet(bytes(hex[0, 2] + size + hex[4, hex.size - 4]), V5) }.kind, hex
+  end
+end
+
+test "reads 50000 random packets without a panic" do
+  random = Random.new(5_u64)
+  50000.times do
+    size = random.rand(60)
+    packet = Bytes.new(2 + size) { |i| i == 1 ? size.to_u8 : random.rand(256).to_u8 }
+    packet[0] = [0x20, 0x30, 0x32, 0x40, 0x90, 0xB0, 0xE0][random.rand(7)].to_u8
+    # A list of properties that starts in the right place more often than not.
+    if size > 8 && random.rand(2) == 0
+      packet[2] = 0_u8
+      packet[3] = 1_u8
+      packet[5] = random.rand(size - 4).to_u8
+      packet[6] = [1, 2, 3, 8, 9, 11, 35, 38, 31, 33][random.rand(10)].to_u8
+    end
+    read_packet(packet, V5)
+    unpack(packet, 2)
+  end
+end
+
+test "answers the broker's reasons" do
+  broker = ->(talk : Talk, _count : Int32) do
+    talk.hear
+    talk.say("2003000000")
+    talk.hear
+    talk.say("90090001051f00026e6f87")
+    talk.hear
+    talk.say("4003000297")
+    talk.hear
+    talk.say("5003000390")
+    # After a refusal there is no second half.
+    assert_eq "e000", talk.hear
+    nil
+  end
+  with_broker(broker) do |client|
+    error = assert_error(MqttError) { client.subscribe("a") }
+    assert_eq 0x87, error.code
+    assert_includes error.message, "not authorized (no)"
+    assert_includes assert_error(MqttError) { client.publish("a", "x", qos: 1) }.message, "over quota"
+    assert_includes assert_error(MqttError) { client.publish("a", "x", qos: 2) }.message, "does not take this topic"
+  end
+end
+
+test "keeps to what the broker allows" do
+  rounds = 0
+  broker = ->(talk : Talk, _count : Int32) do
+    talk.hear
+    # Two at a time, packets of 40 bytes at most, QoS 1 at most, keeps nothing.
+    talk.say("200f00000c210002270000002824012500")
+    waiting = [] of String
+    while (packet = talk.hear)
+      break if packet == "e000"
+      waiting << packet[10, 4]
+      if waiting.size == 2
+        assert talk.silent?(30), "more than two"
+        rounds += 1
+        waiting.each { |id| talk.say("4002" + id) }
+        waiting.clear
+      end
+    end
+    nil
+  end
+  with_broker(broker) do |client|
+    assert_eq 0x95, assert_error(MqttError) { client.publish("a", "x" * 40, qos: 1) }.code
+    assert_eq 0x9B, assert_error(MqttError) { client.publish("a", "x", qos: 2) }.code
+    assert_eq 0x9A, assert_error(MqttError) { client.publish("a", "x", retain: true) }.code
+    group do |g|
+      10.times do
+        g.spawn(unit: :same) do
+          client.publish("a", "x", qos: 1).or_panic
+          0
+        end
+      end
+      0
+    end
+  end
+  assert_eq 5, rounds
+end
+
+test "says why the broker ended the connection, and comes back" do
+  broker = ->(talk : Talk, count : Int32) do
+    talk.hear
+    talk.say("2003000000")
+    talk.say("e0018e") if count == 1
+    talk.hear unless count == 1
+    nil
+  end
+  with_broker(broker) do |client|
+    said = [] of String
+    client.on_change = ->(why : MqttError?) { said << (why.nil? ? "back" : why.message); nil }
+    sleep(300)
+    assert_eq 2, said.size
+    assert_includes said[0], "another client connected with the same client id"
+    assert_eq "back", said[1]
+  end
+end
+
+test "refuses 5.0's options over 3.1.1" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) do
+      socket = listener.accept
+      if socket.is_a?(IyiSocket)
+        talk = Talk.new(socket)
+        talk.hear
+        talk.say("20020000")
+        talk.hear
+      end
+      0
+    end
+    MqttClient.open("127.0.0.1", listener.local_port) do |client|
+      assert_eq ErrorKind::Invalid, assert_error(MqttError) { client.subscribe("a", no_local: true) }.kind
+    end.or_panic
+    listener.close
+    0
+  end
+end

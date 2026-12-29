@@ -1,6 +1,6 @@
 # iyi-mqtt
 
-An MQTT client for [iyi](https://iyi.dev): send measurements to a broker, and receive them. No dependencies beyond iyi's standard library.
+An MQTT client for [iyi](https://iyi.dev), for versions 3.1.1 and 5.0: send measurements to a broker, and receive them. No dependencies beyond iyi's standard library.
 
 [Türkçe](README.tr.md)
 
@@ -85,6 +85,25 @@ end
 
 Two clients must not have the same `client_id`: the broker throws one out each time the other connects.
 
+## Messages that must not be lost
+
+`publish` waits for the broker, so a program cannot go on while there is no connection. `queue` hands the message over and answers at once. The client sends it when it can, in order, and again until the broker has it:
+
+```crystal
+import github.com/cangnss/iyi-mqtt/outbox::{MqttOutbox}
+
+def count_pieces : Nil | MqttError | Cancelled
+  outbox = MqttOutbox.new("pieces.outbox")
+  MqttClient.open("127.0.0.1", outbox: outbox, start_offline: true) do |client|
+    3.times { |i| client.queue("line3/pieces", i.to_s).or_panic }
+  end
+end
+```
+
+With a file name, a message is on the disk before `queue` answers, and goes out after a crash, a power cut or a restart. Without one it is kept in memory only. `start_offline: true` starts the program whether the broker can be reached or not.
+
+After a restart a message that was on its way may arrive twice, even with QoS 2. Put a number or a time in it if that matters. One program at a time may use a file.
+
 ## Errors
 
 Nothing raises when the network or the broker misbehaves. Every method answers its value or an `MqttError`, whose `kind` is:
@@ -94,8 +113,10 @@ Nothing raises when the network or the broker misbehaves. Every method answers i
 | `Connection` | no connection, or it was lost |
 | `Timeout` | the broker did not answer in time. After a `publish` nobody knows whether it has the message |
 | `Refused` | the broker said no: wrong password, or a topic that is not allowed |
-| `Protocol` | what answered does not speak MQTT 3.1.1 |
+| `Protocol` | what answered does not speak MQTT |
 | `Invalid` | the call cannot be, such as publishing to `a/+`; nothing was sent |
+| `Full` | the outbox holds as much as it may, 100 000 messages unless told otherwise |
+| `Storage` | the outbox's file could not be written |
 
 `.or_panic` ends the program on an error. In a program that is to stay up, look at the answer instead:
 
@@ -126,6 +147,44 @@ end
 The broker's certificate is always checked. `tls.iyi` says how to trust your own issuer and present a client certificate.
 
 **Without TLS the password and every message travel readable.** Use it wherever the way leaves a network you trust.
+
+## Through a WebSocket
+
+For networks that let only the web through:
+
+```crystal
+import github.com/cangnss/iyi-mqtt/stream::{TcpDialer}
+import github.com/cangnss/iyi-mqtt/web::{WebDialer}
+
+def through_the_web : MqttClient
+  MqttClient.new(WebDialer.new(TcpDialer.new("broker.example", 8080), "/mqtt"))
+end
+```
+
+With a `TlsDialer` inside it is encrypted. The path is the broker's choice; `/mqtt` is usual.
+
+## MQTT 5.0
+
+```crystal
+import github.com/cangnss/iyi-mqtt/packets::{Version}
+import github.com/cangnss/iyi-mqtt/props::{Properties}
+
+def five : Nil | MqttError | Cancelled
+  MqttClient.open("127.0.0.1", version: Version::V5) do |client|
+    about = Properties.new(content_type: "text/plain", expiry: 60_i64, user: [{"unit", "°C"}])
+    client.publish("plant/1/temperature", "23.5", qos: 1, properties: about).or_panic
+  end
+end
+```
+
+What 5.0 brings here:
+
+- the broker says why it refuses, such as "not authorized" or "over quota",
+- messages carry properties: what they are, when they expire, where an answer goes, and names and values of your own,
+- the client keeps to the limits the broker names: messages at once, size, QoS,
+- `subscribe` can leave out what this client sends itself (`no_local`) and what the broker kept (`no_retained`).
+
+Use 3.1.1, the default, unless you need one of these. Brokers speak both.
 
 ## With iyi-modbus
 
@@ -158,9 +217,7 @@ The password for `--user` is read from `MQTT_PASSWORD`. `--help` lists the rest.
 
 ## What it does not do yet
 
-- MQTT 5.0. Brokers speak 3.1.1 as well.
-- MQTT over WebSocket.
-- Keep unsent messages over a restart of the program. They are in memory only.
+- Of MQTT 5.0: topic aliases, subscription identifiers, and logging in by several steps (AUTH).
 - Several filters in one request; call `subscribe` for each.
 
 A message is confirmed to the broker once it is in this program's memory. One that was not taken with `receive` when the program ends is lost.
@@ -168,11 +225,26 @@ A message is confirmed to the broker once it is in this program's memory. One th
 ## Tests
 
 ```sh
-iyi test test/                                          # the standard's bytes, and a broker that misbehaves
+iyi test test/                                          # the standards' bytes, and brokers that misbehave
 pip install paho-mqtt && python3 interop/check.py       # Mosquitto and Paho; needs mosquitto and openssl
 ```
 
-The second one switches Mosquitto off and on three times while 400 numbers go through at QoS 2, and checks that each arrives once and in order.
+The second one switches Mosquitto off and on while 400 numbers go through at QoS 2, and checks that each arrives once and in order. It also kills a program that queues messages six times without warning, and checks that none is lost.
+
+## Speed
+
+Messages of 100 bytes a second, with Mosquitto on the same 2-core Linux machine, the middle of five runs (three for Python):
+
+| | iyi-mqtt | Paho for Go | Paho for Python |
+|---|---|---|---|
+| QoS 1, one at a time | 19 500 | 15 700 | 5 400 |
+| QoS 1, fifty at a time | 151 000 | 48 000 | 10 100 |
+| QoS 0, sent and received | 200 300 | 111 500 | 17 800 |
+| Memory | 14 MB | 14 MB | 116 MB |
+
+Over MQTT 5.0 iyi-mqtt was about as fast. Messages queued through a file went at 6 200 a second there; on a slow disk it is far less.
+
+Do not choose a library by this: a plant seldom sends more than some hundred messages a second, which all three carry with ease, and the others have been in use for years. Measured on 29 December 2026 with iyi 0.22.0, Mosquitto 2.0.18, paho.mqtt.golang 1.5.0 and paho-mqtt 2.2.0; `bench/speed.iyi` is this package's side.
 
 ## License
 

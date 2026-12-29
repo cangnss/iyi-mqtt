@@ -119,7 +119,7 @@ test "publishes, subscribes and says goodbye" do
 end
 
 test "says why it was refused" do
-  [{1, "3.1.1"}, {2, "client id"}, {3, "not available"}, {4, "wrong user name or password"}, {5, "not authorized"}].each do |code, words|
+  [{1, "this version"}, {2, "client id"}, {3, "not available"}, {4, "wrong user name or password"}, {5, "not authorized"}].each do |code, words|
     broker = ->(guest : Guest, _count : Int32) { guest.next; guest.say("2002000#{code}"); nil }
     with_broker(broker) do |port|
       error = assert_error(MqttError) { MqttClient.open("127.0.0.1", port) { |_| assert false, "not reached" } }

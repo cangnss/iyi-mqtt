@@ -17,6 +17,8 @@ import threading
 import time
 
 import paho.mqtt.client as paho
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.properties import Properties
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BROKER = shutil.which("mosquitto") or "/usr/sbin/mosquitto"
@@ -97,8 +99,9 @@ with tempfile.TemporaryDirectory() as folder:
 
     broker = Broker(folder, "allow_anonymous true")
     port = str(broker.port)
-    subprocess.run([worker, "round", port], check=True, timeout=120)
-    print("ok - messages of 0 to 900000 bytes go through Mosquitto and back, at every QoS")
+    for version in ("3", "5"):
+        subprocess.run([worker, "round", port, version, "plain"], check=True, timeout=120)
+    print("ok - messages of 0 to 900000 bytes go through Mosquitto and back, at every QoS, over 3.1.1 and 5.0")
 
     client, got = listener(broker.port, "from/iyi/#")
     for qos in "012":
@@ -128,6 +131,29 @@ with tempfile.TemporaryDirectory() as folder:
         one.loop_stop()
         one.disconnect()
 
+    five = paho.Client(paho.CallbackAPIVersion.VERSION2, protocol=paho.MQTTv5)
+    asked, ready = [], threading.Event()
+
+    def reply(c, _u, m):
+        asked.append(m)
+        back = Properties(PacketTypes.PUBLISH)
+        back.CorrelationData = m.properties.CorrelationData
+        back.UserProperty = ("sure", "yes")
+        c.publish(m.properties.ResponseTopic, "23.5", 1, properties=back)
+
+    five.on_message = reply
+    five.on_subscribe = lambda *_: ready.set()
+    five.connect("127.0.0.1", broker.port)
+    five.loop_start()
+    five.subscribe("questions", 1)
+    assert ready.wait(10)
+    subprocess.run([worker, "ask", port], check=True, timeout=30)
+    question = asked[0].properties
+    assert (question.ContentType, question.PayloadFormatIndicator, question.UserProperty) == ("text/plain", 1, [("unit", "°C")]), question
+    five.loop_stop()
+    five.disconnect()
+    print("ok - a question over MQTT 5 gets its answer from Paho, properties and all")
+
     hearing = subprocess.Popen([worker, "listen", port], stdout=subprocess.PIPE, text=True)
     time.sleep(1)
     counting = subprocess.Popen([worker, "numbers", port])
@@ -140,6 +166,41 @@ with tempfile.TemporaryDirectory() as folder:
     assert counting.wait(30) == 0
     assert out == [str(i) for i in range(400)], (len(out), len(set(out)), out[:5], out[-5:])
     print("ok - 400 numbers at QoS 2 arrive once and in order while the broker is switched off and on three times")
+
+    # Paho keeps count; this package's program is killed without warning again
+    # and again, and the broker goes away as well.
+    counter, counted = listener(broker.port, "queued", 1)
+    box, said, at = str(folder / "outbox"), [], 0
+    for turn in range(6):
+        filling = subprocess.Popen([worker, "queue", port, box, str(at), "100000"], stdout=subprocess.PIPE, text=True)
+        if turn % 2:
+            time.sleep(0.2)
+            broker.stop()
+        end = time.time() + 0.6
+        while time.time() < end:
+            said.append(int(filling.stdout.readline()))
+        filling.kill()
+        rest = filling.stdout.read()
+        said += [int(line) for line in rest.split("\n")[:-1]]
+        filling.wait()
+        # The one after the last it spoke of may be in the outbox too.
+        at = said[-1] + 2
+        if turn % 2:
+            broker.start()
+            until(counter.is_connected)
+            time.sleep(0.3)
+    subprocess.run([worker, "queue", port, box, "0", "0"], check=True, timeout=60)
+    until(lambda: set(said) <= {int(one[1]) for one in counted}, 20)
+    counter.loop_stop()
+    counter.disconnect()
+    print(f"ok - none of {len(said)} queued messages is lost while the program is killed six times and the broker three")
+    broker.stop()
+
+    ws = free_port()
+    broker = Broker(folder, "allow_anonymous true", f"listener {ws} 127.0.0.1", "protocol websockets")
+    for version in ("3", "5"):
+        subprocess.run([worker, "round", str(ws), version, "web"], check=True, timeout=120)
+    print("ok - the same through a WebSocket")
     broker.stop()
 
     passwords = folder / "passwords"
@@ -156,7 +217,7 @@ with tempfile.TemporaryDirectory() as folder:
     certificates(folder)
     broker = Broker(folder, "allow_anonymous true", f"cafile {folder}/ca.pem", f"certfile {folder}/server.pem", f"keyfile {folder}/server.key")
     port = str(broker.port)
-    subprocess.run([worker, "round", port, str(folder / "ca.pem")], check=True, timeout=120)
+    subprocess.run([worker, "round", port, "5", "plain", str(folder / "ca.pem")], check=True, timeout=120)
     for host, ca in (("localhost", "other.pem"), ("127.0.0.1", "ca.pem")):
         done = mqtt("pub", "a", "x", "--tls", "--ca", str(folder / ca), "--host", host, "--port", port)
         assert done.returncode == 1, done
@@ -164,7 +225,7 @@ with tempfile.TemporaryDirectory() as folder:
     print("ok - the same over TLS, and a certificate of another issuer or name is refused")
 
     mistakes = [["pub"], ["pub", "a"], ["sub"], ["fly"], ["pub", "a", "b", "--qos", "3"], ["pub", "a", "b", "--port", "0"], ["pub", "a", "b", "--ca", "x"],
-                ["sub", "a", "--what"], ["sub", "a", "--count"], ["pub", "a", "b", "--tls", "--ca", "/nowhere"], []]
+                ["sub", "a", "--what"], ["sub", "a", "--count"], ["pub", "a", "b", "--tls", "--ca", "/nowhere"], ["pub", "a", "b", "--web", "mqtt"], ["pub", "a", "b", "--outbox", "x"], []]
     for words in mistakes:
         assert mqtt(*words).returncode == 2, words
     for words in (["pub", "a/#", "x"], ["pub", "a", "x"]):

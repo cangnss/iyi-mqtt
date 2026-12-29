@@ -1,0 +1,61 @@
+# How fast this client is with a broker on the same computer.
+#
+#     iyi build --release -o speed bench/speed.iyi && ./speed 1883 3
+#
+# The arguments are the port, and 5 for MQTT 5.0.
+module bench/speed
+
+import std/int
+import std/time::{Time}
+import client::{MqttClient}
+import outbox::{MqttOutbox}
+import packets::{Version}
+
+port = (Program.args[0]? || "1883").to_i
+text = "x" * 100
+version = Program.args[1]? == "5" ? Version::V5 : Version::V311
+
+def timed(name : String, count : Int32, & : -> _) : Nil
+  started = Time.monotonic
+  yield
+  puts "#{name}\t#{(count / (Time.monotonic - started).total_seconds).to_i}"
+  STDOUT.flush
+end
+
+MqttClient.open("127.0.0.1", port, version: version) do |client|
+  timed("qos1 one at a time", 10000) { 10000.times { client.publish("s/a", text, qos: 1).or_panic } }
+  timed("qos1 fifty at a time", 50000) do
+    group do |g|
+      50.times do
+        g.spawn(unit: :same) do
+          1000.times { client.publish("s/a", text, qos: 1).or_panic }
+          0
+        end
+      end
+      0
+    end
+  end
+  MqttClient.open("127.0.0.1", port, version: version) do |other|
+    other.subscribe("s/b").or_panic
+    timed("qos0 sent and received", 100000) do
+      group do |g|
+        g.spawn(unit: :same) do
+          100000.times { client.publish("s/b", text).or_panic }
+          0
+        end
+        100000.times { raise "lost" if other.receive(10000).or_panic.nil? }
+        0
+      end
+    end
+  end.or_panic
+end.or_panic
+
+# On the disk before `queue` answers, one after another.
+if Program.args.size > 2
+  MqttClient.open("127.0.0.1", port, version: version, outbox: MqttOutbox.new(Program.args[2])) do |client|
+    timed("qos1 through a file", 2000) do
+      2000.times { client.queue("s/a", text).or_panic }
+      client.flush(60000)
+    end
+  end.or_panic
+end

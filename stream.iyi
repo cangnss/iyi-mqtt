@@ -19,6 +19,8 @@ end
 
 # Something that can be connected to, again after each loss.
 pub abstract class Dialer
+  abstract def host : String
+  abstract def port : Int32
   # The broker's address, for messages.
   abstract def name : String
   abstract def dial(ms : Int32) : ByteStream | MqttError | Cancelled

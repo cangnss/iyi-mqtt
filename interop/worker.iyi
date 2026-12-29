@@ -8,9 +8,12 @@ import std/text
 import std/tls::{TlsConfig}
 import std/x509::{Certificate}
 import client::{MqttClient}
-import packets::{Message, MqttError}
+import outbox::{MqttOutbox}
+import packets::{Message, MqttError, Version}
+import props::{Properties}
 import stream::{TcpDialer}
 import tls::{TlsDialer}
+import web::{WebDialer}
 
 port = Program.args[1].to_i
 
@@ -21,13 +24,17 @@ end
 
 case Program.args[0]
 when "round"
-  if Program.args.size > 2
+  # round PORT VERSION WAY [CA]
+  version = Program.args[2] == "5" ? Version::V5 : Version::V311
+  if Program.args.size > 4
     config = TlsConfig.new
-    config.roots = Certificate.from_pem(File.read(Program.args[2])).or_panic
-    client = MqttClient.new(TlsDialer.new("localhost", port, config))
+    config.roots = Certificate.from_pem(File.read(Program.args[4])).or_panic
+    dialer = TlsDialer.new("localhost", port, config)
   else
-    client = MqttClient.new(TcpDialer.new("127.0.0.1", port))
+    dialer = TcpDialer.new("127.0.0.1", port)
   end
+  dialer = WebDialer.new(dialer, "/mqtt") if Program.args[3] == "web"
+  client = MqttClient.new(dialer, version: version)
   client.run do |open|
     assert_eq 2, open.subscribe("round/#", qos: 2).or_panic
     [0, 1, 127, 128, 16383, 70000, 900000].each do |size|
@@ -63,6 +70,35 @@ when "listen"
       STDOUT.flush
       break if message.text == "399"
     end
+  end.or_panic
+when "queue"
+  # Hands over the numbers from one to another, and says so after each; is
+  # killed on the way.
+  MqttClient.open("127.0.0.1", port, client_id: "queue", outbox: MqttOutbox.new(Program.args[2]), start_offline: true, max_pause_ms: 100) do |client|
+    (Program.args[3].to_i...Program.args[4].to_i).each do |i|
+      client.queue("queued", i.to_s).or_panic
+      puts i
+      STDOUT.flush
+      sleep(1)
+    end
+    client.flush(20000)
+  end.or_panic
+when "ask"
+  # A question over MQTT 5, answered by Paho.
+  MqttClient.open("127.0.0.1", port, version: Version::V5) do |client|
+    client.subscribe("answers/me", qos: 1).or_panic
+    question = Properties.new(content_type: "text/plain", text: true, expiry: 60_i64, response_topic: "answers/me",
+      correlation: Bytes.new(3) { |i| (i + 250).to_u8 }, user: [{"unit", "°C"}])
+    client.publish("questions", "how warm?", qos: 1, properties: question).or_panic
+    answer = taken(client)
+    assert_eq "23.5", answer.text
+    back = answer.properties || raise "no properties"
+    assert_eq "fafbfc", (back.correlation || Bytes.new(0)).hexstring
+    assert_eq "yes", back.user("sure")
+    # What this client sends itself does not come back.
+    client.subscribe("mine", no_local: true).or_panic
+    client.publish("mine", "x", qos: 1).or_panic
+    assert_eq nil, client.receive(200).or_panic
   end.or_panic
 when "will"
   will = Message.new("will", Bytes.new(4) { |i| "gone".byte_at(i) }, 1)

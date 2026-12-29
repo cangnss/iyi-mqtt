@@ -1,0 +1,236 @@
+# Messages on their way out, kept until the broker has them.
+#
+#     outbox = MqttOutbox.new("/var/lib/line3/outbox")
+#     MqttClient.open("broker.example", outbox: outbox) do |client|
+#       client.queue("line3/count", "17")
+#     end
+#
+# With a path they are in that file before `queue` answers, and still there
+# when the program is started again after a crash or a power cut. Without one
+# they are in memory only.
+#
+# The file is a list of records: a message that came, or the number of one
+# that is done. Each has a checksum, so what a power cut left half written is
+# found and dropped. It is written anew when most of it is done with. One
+# program at a time may use it.
+@[Unsafe("asks the system to put a file on the disk, for which std/file has no form")]
+module outbox
+
+import std/digest::{CRC32}
+import std/file::{File, FileIO, IOError}
+import std/int
+import std/slice::{Bytes, Slice}
+import packets::{ErrorKind, Message, MqttError, Publish, Version, publish_packet, read_packet}
+
+{% if flag?(:darwin) %}
+  lib LibSync
+    fun fsync(fd : Int32) : Int32
+  end
+{% elsif flag?(:win32) %}
+  lib LibSync
+    fun FlushFileBuffers(handle : Void*) : Int32
+  end
+{% end %}
+
+# Records shorter than this are never worth writing the file anew.
+SMALL = 1048576_i64
+
+pub class MqttOutbox
+  getter path : String?
+  # The most messages it takes.
+  getter max : Int32
+  @waiting : Hash(Int64, Message)
+  @last : Int64
+  @file : FileIO?
+  @lock : FileIO?
+  @written : Int64
+  @live : Int64
+  @sizes : Hash(Int64, Int64)
+
+  def initialize(@path : String? = nil, *, @max : Int32 = 100000)
+    raise "an outbox for #{@max} messages is of no use" if @max < 1
+    @waiting = {} of Int64 => Message
+    @last = 0_i64
+    @file = nil
+    @lock = nil
+    @written = 0_i64
+    @live = 0_i64
+    @sizes = {} of Int64 => Int64
+  end
+
+  # How many messages wait.
+  def size : Int32
+    @waiting.size
+  end
+
+  # Reads what an earlier run left; `MqttClient#run` does it.
+  def open : Nil | MqttError
+    path = @path
+    return nil if path.nil? || !@file.nil?
+    lock = File.open?("#{path}.lock", "w", perm: 0o600)
+    return trouble(lock) if lock.is_a?(IOError)
+    unless lock.try_flock_exclusive
+      lock.close
+      return MqttError.new(ErrorKind::Storage, "#{path} is in use by another program")
+    end
+    @lock = lock
+    if File.info?(path)
+      text = File.read?(path)
+      return trouble(text) if text.is_a?(IOError)
+      load(text)
+    end
+    renew(path)
+  end
+
+  def close : Nil
+    [@file, @lock].each { |one| one.close if one }
+    @file = nil
+    @lock = nil
+  end
+
+  # Takes *message* and answers its number.
+  def add(message : Message) : Int64 | MqttError
+    return MqttError.new(ErrorKind::Full, "#{@max} messages wait already") if @waiting.size >= @max
+    number = @last + 1_i64
+    record = message_record(number, message)!
+    keep(record, true)!
+    @last = number
+    @waiting[number] = message
+    @sizes[number] = record.size.to_i64
+    @live += record.size.to_i64
+    number
+  end
+
+  # Those with a number above *number*, the oldest first, at most *count*.
+  def after(number : Int64, count : Int32) : Array(Tuple(Int64, Message))
+    found = [] of Tuple(Int64, Message)
+    @waiting.each do |one, message|
+      break if found.size >= count
+      found << {one, message} if one > number
+    end
+    found
+  end
+
+  # The broker has message *number*, or never will.
+  def done(number : Int64) : Nil | MqttError
+    return nil if @waiting.delete(number).nil?
+    @live -= @sizes.delete(number) || 0_i64
+    # Not put on the disk at once: the worst that can come of it is that the
+    # message goes out twice.
+    keep(record(68_u8, number, [] of UInt8), false)!
+    path = @path
+    return nil if path.nil? || @written < SMALL || @written < @live * 2
+    renew(path)
+  end
+
+  private def keep(record : Array(UInt8), sync : Bool) : Nil | MqttError
+    file = @file
+    return @path.nil? ? nil : MqttError.new(ErrorKind::Storage, "#{@path} is not open") if file.nil?
+    failed = file.write?(record.to_unsafe, record.size) || file.flush?
+    return trouble(failed) unless failed.nil?
+    @written += record.size.to_i64
+    sync ? synced(file) : nil
+  end
+
+  private def synced(file : FileIO) : Nil | MqttError
+    good = false
+    {% if flag?(:darwin) %}
+      good = LibSync.fsync(file.fd) == 0
+    {% elsif flag?(:win32) %}
+      good = LibSync.FlushFileBuffers(Pointer(Void).new(file.handle.to_u64)) != 0
+    {% else %}
+      result = uninitialized Int64
+      {% if flag?(:x86_64) %}
+        asm("syscall" : "={rax}"(result) : "{rax}"(74_i64), "{rdi}"(file.fd.to_i64) : "rcx", "r11", "memory" : "volatile")
+      {% else %}
+        asm("svc #0" : "={x0}"(result) : "{x8}"(82_i64), "{x0}"(file.fd.to_i64) : "memory" : "volatile")
+      {% end %}
+      good = result == 0_i64
+    {% end %}
+    good ? nil : MqttError.new(ErrorKind::Storage, "#{file.path} could not be put on the disk")
+  end
+
+  # Writes the file anew with only what waits, beside the old one until it is
+  # whole.
+  private def renew(path : String) : Nil | MqttError
+    fresh = "#{path}.new"
+    file = File.open?(fresh, "w", perm: 0o600)
+    return trouble(file) if file.is_a?(IOError)
+    size = 0_i64
+    @waiting.each do |number, message|
+      record = message_record(number, message)!
+      failed = file.write?(record.to_unsafe, record.size)
+      unless failed.nil?
+        file.close
+        return trouble(failed)
+      end
+      size += record.size.to_i64
+      @sizes[number] = record.size.to_i64
+    end
+    failed = file.flush?
+    problem = failed.nil? ? synced(file) : trouble(failed)
+    file.close
+    return problem unless problem.nil?
+    if (old = @file)
+      old.close
+    end
+    @file = nil
+    File.rename(fresh, path)
+    opened = File.open?(path, "a", perm: 0o600)
+    return trouble(opened) if opened.is_a?(IOError)
+    @file = opened
+    @written = size
+    @live = size
+    nil
+  end
+
+  private def message_record(number : Int64, message : Message) : Array(UInt8) | MqttError
+    # The number of the packet is given when it is sent.
+    record(77_u8, number, publish_packet(message, 1, false, Version::V5)!.to_a)
+  end
+
+  # Length and checksum of the rest; what it is; the message's number; and,
+  # for one that came, the message.
+  private def record(kind : UInt8, number : Int64, body : Array(UInt8)) : Array(UInt8)
+    rest = [kind]
+    8.times { |i| rest << ((number >> (56 - 8 * i)) & 0xFF).to_u8 }
+    rest.concat(body)
+    whole = four(rest.size.to_u32) + four(CRC32.update(0_u32, rest.to_unsafe, rest.size))
+    whole.concat(rest)
+    whole
+  end
+
+  private def four(value : UInt32) : Array(UInt8)
+    Array(UInt8).new(4) { |i| ((value >> (24 - 8 * i)) & 0xFF_u32).to_u8 }
+  end
+
+  private def load(text : String) : Nil
+    at = 0
+    while at + 17 <= text.bytesize
+      size = number_in(text, at, 4)
+      # What a power cut left half written, and nothing after it counts.
+      return if size < 9_i64 || size > (text.bytesize - at - 8).to_i64
+      return if CRC32.update(0_u32, text.to_unsafe + at + 8, size.to_i32).to_i64 != number_in(text, at + 4, 4)
+      number = number_in(text, at + 9, 8)
+      if text.byte_at(at + 8) == 77_u8
+        start = at + 17
+        packet = read_packet(Bytes.new(size.to_i32 - 9) { |i| text.byte_at(start + i) }, Version::V5)
+        @waiting[number] = packet.message if packet.is_a?(Publish)
+      else
+        @waiting.delete(number)
+      end
+      @last = number if number > @last
+      at += 8 + size.to_i32
+    end
+  end
+
+  private def number_in(text : String, at : Int32, size : Int32) : Int64
+    value = 0_i64
+    size.times { |i| value = (value << 8) | text.byte_at(at + i).to_i64 }
+    value
+  end
+
+  private def trouble(error : IOError) : MqttError
+    MqttError.new(ErrorKind::Storage, error.message)
+  end
+end

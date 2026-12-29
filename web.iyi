@@ -1,0 +1,233 @@
+# MQTT inside a WebSocket (section 6 of the standards), for networks that let
+# only the web through, and brokers that offer nothing else.
+#
+#     MqttClient.new(WebDialer.new(TcpDialer.new("broker.example", 8080), "/mqtt"))
+#     MqttClient.new(WebDialer.new(TlsDialer.new("broker.example", 443), "/mqtt"))
+#
+# The handshake and the frames are written here rather than taken from
+# std/websocket, whose reading and closing cannot be given a time limit.
+module web
+
+import std/base64::{Base64}
+import std/int
+import std/random::{Random}
+import std/slice::{Bytes, Slice}
+import std/text
+import std/time::{Time}
+import std/websocket::{WebSocket}
+import packets::{ErrorKind, MqttError}
+import stream::{ByteStream, Dialer}
+
+# The most the answer to the handshake may take.
+MAX_HEAD = 16384
+
+pub class WebDialer < Dialer
+  getter path : String
+  @inner : Dialer
+  @headers : Hash(String, String)
+
+  # Goes through what *inner* connects. *headers* are sent along, such as an
+  # `Authorization`.
+  def initialize(@inner : Dialer, @path : String = "/mqtt", @headers : Hash(String, String) = {} of String => String)
+    raise "the path #{@path.inspect} cannot be asked for" if !@path.starts_with?("/") || !clean?(@path) || @path.includes?(" ")
+    @headers.each { |name, value| raise "the header #{name.inspect} cannot be sent" if name == "" || name.includes?(":") || !clean?(name) || !clean?(value) }
+  end
+
+  private def clean?(text : String) : Bool
+    text.each_char { |char| return false if char.ord < 32 || char.ord == 127 }
+    true
+  end
+
+  def host : String
+    @inner.host
+  end
+
+  def port : Int32
+    @inner.port
+  end
+
+  def name : String
+    "#{@inner.name}#{@path}"
+  end
+
+  def dial(ms : Int32) : ByteStream | MqttError | Cancelled
+    deadline = Time.monotonic.total_milliseconds + ms
+    stream = @inner.dial(ms)!
+    greeted = greet(stream, deadline)
+    return greeted if greeted.is_a?(WebStream)
+    stream.close
+    greeted
+  end
+
+  private def greet(stream : ByteStream, deadline : Float64) : WebStream | MqttError | Cancelled
+    key = Base64.encode(String.new(Random::Secure.random_bytes(16)))
+    address = host.includes?(":") && !host.starts_with?("[") ? "[#{host}]" : host
+    text = "GET #{@path} HTTP/1.1\r\nHost: #{address}:#{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+           "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\nSec-WebSocket-Key: #{key}\r\n"
+    @headers.each { |name, value| text += "#{name}: #{value}\r\n" }
+    text += "\r\n"
+    stream.write(Bytes.new(text.bytesize) { |i| text.byte_at(i) }, left(deadline))!
+    head = [] of UInt8
+    buffer = Bytes.new(1)
+    # A byte at a time, not to take any of what comes after it.
+    until head.size >= 4 && head[head.size - 1] == 10_u8 && head[head.size - 2] == 13_u8 && head[head.size - 3] == 10_u8
+      return refused("an answer without an end") if head.size >= MAX_HEAD
+      return MqttError.new(ErrorKind::Timeout, "no answer from #{name} in time") if left(deadline) < 2
+      got = stream.read(buffer, left(deadline))!
+      return refused("no answer") if got == 0
+      head << buffer[0]
+    end
+    lines = String.new(head).split("\r\n")
+    words = lines[0].split(" ")
+    return refused("#{words[1]? || "nothing"} instead of a WebSocket") if !lines[0].starts_with?("HTTP/1.1 ") || words[1]? != "101"
+    accepted = false
+    lines.each do |line|
+      colon = line.index(":")
+      next if colon.nil?
+      name = line[0, colon].downcase
+      value = line[colon + 1, line.size - colon - 1].strip
+      accepted = value == WebSocket.accept(key) if name == "sec-websocket-accept"
+      return refused("another protocol than mqtt") if name == "sec-websocket-protocol" && value.downcase != "mqtt"
+      return refused("an extension nobody asked for") if name == "sec-websocket-extensions"
+    end
+    accepted ? WebStream.new(stream) : refused("an answer that is not to this question")
+  end
+
+  private def left(deadline : Float64) : Int32
+    left = (deadline - Time.monotonic.total_milliseconds).to_i32
+    left < 1 ? 1 : left
+  end
+
+  private def refused(what : String) : MqttError
+    MqttError.new(ErrorKind::Connection, "#{name} answered with #{what}")
+  end
+end
+
+class WebStream < ByteStream
+  @stream : ByteStream
+  @random : Random
+  # What is left of the frame being read, and whether it is one of data.
+  @left : Int64
+  @ended : Bool
+  @writing : Bool
+  # An answer to a ping that came while a frame was on its way out.
+  @pong : Bytes?
+
+  def initialize(@stream : ByteStream)
+    @random = Random.new
+    @left = 0_i64
+    @ended = false
+    @writing = false
+    @pong = nil
+  end
+
+  def read(buffer : Bytes, ms : Int32) : Int32 | MqttError | Cancelled
+    while @left == 0_i64
+      return 0 if @ended
+      # Only the first byte is waited for as told; a frame's head comes whole.
+      head = Bytes.new(2)
+      got = @stream.read(head[0, 1], ms)!
+      return 0 if got == 0
+      fill(head, 1)!
+      size = (head[1] & 127_u8).to_i64
+      return broken("a masked frame") if head[1] >= 128_u8
+      if size > 125_i64
+        more = Bytes.new(size == 126_i64 ? 2 : 8)
+        fill(more, 0)!
+        size = 0_i64
+        more.each { |byte| size = (size << 8) | byte.to_i64 }
+        return broken("a frame of impossible length") if size < 0_i64
+      end
+      return broken("a frame with an extension") if head[0] & 0x70_u8 != 0_u8
+      case head[0] & 15_u8
+      when 0_u8, 2_u8 then @left = size
+      when 8_u8, 9_u8, 10_u8
+        return broken("a control frame too long") if size > 125_i64
+        body = Bytes.new(size.to_i32)
+        fill(body, 0)!
+        if head[0] & 15_u8 == 8_u8
+          @ended = true
+          send(8, body, 1000)
+          return 0
+        end
+        answer(body)! if head[0] & 15_u8 == 9_u8
+      else return broken("a frame that is not binary")
+      end
+    end
+    most = @left < buffer.size.to_i64 ? @left.to_i32 : buffer.size
+    got = @stream.read(buffer[0, most], ms)!
+    @left -= got.to_i64
+    got
+  end
+
+  private def fill(bytes : Bytes, from : Int32) : Nil | MqttError | Cancelled
+    filled = from
+    while filled < bytes.size
+      got = @stream.read(bytes[filled, bytes.size - filled], 30000)
+      return MqttError.new(ErrorKind::Connection, "a WebSocket frame stopped half way") if got.is_a?(MqttError) && got.kind == ErrorKind::Timeout
+      return got unless got.is_a?(Int32)
+      return MqttError.new(ErrorKind::Connection, "the connection was closed") if got == 0
+      filled += got
+    end
+    nil
+  end
+
+  private def broken(what : String) : MqttError
+    MqttError.new(ErrorKind::Protocol, "the broker sent #{what}")
+  end
+
+  private def answer(body : Bytes) : Nil | MqttError | Cancelled
+    if @writing
+      @pong = body
+      return nil
+    end
+    send(10, body, 10000)
+  end
+
+  def write(bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+    send(2, bytes, ms)!
+    if (pong = @pong)
+      @pong = nil
+      return send(10, pong, ms)
+    end
+    nil
+  end
+
+  private def send(kind : Int32, bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+    size = bytes.size
+    head = [(128 | kind).to_u8]
+    if size < 126
+      head << (128 | size).to_u8
+    elsif size < 65536
+      head << 254_u8
+      2.times { |i| head << ((size >> (8 - 8 * i)) & 0xFF).to_u8 }
+    else
+      head << 255_u8
+      8.times { |i| head << ((size.to_i64 >> (56 - 8 * i)) & 0xFF).to_u8 }
+    end
+    # The mask keeps careless machines on the way from taking the bytes for
+    # something else.
+    mask = @random.next_u
+    keys = StaticMask.new(mask)
+    4.times { |i| head << keys.at(i) }
+    start = head.size
+    frame = Bytes.new(start + size) { |i| i < start ? head[i] : bytes[i - start] ^ keys.at(i - start) }
+    @writing = true
+    sent = @stream.write(frame, ms)
+    @writing = false
+    sent
+  end
+
+  def close : Nil
+    @stream.close
+  end
+end
+
+struct StaticMask
+  def initialize(@mask : UInt32)
+  end
+
+  def at(index : Int32) : UInt8
+    ((@mask >> (24 - 8 * (index & 3))) & 0xFF_u32).to_u8
+  end
+end

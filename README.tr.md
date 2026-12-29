@@ -1,6 +1,6 @@
 # iyi-mqtt
 
-[iyi](https://iyi.dev) dili için MQTT istemcisi: ölçümleri bir broker'a gönderir ve oradan alır. iyi'nin standart kütüphanesinden başka bağımlılığı yok.
+[iyi](https://iyi.dev) dili için MQTT istemcisi, 3.1.1 ve 5.0 sürümleri: ölçümleri bir broker'a gönderir ve oradan alır. iyi'nin standart kütüphanesinden başka bağımlılığı yok.
 
 [English](README.md)
 
@@ -85,6 +85,25 @@ end
 
 İki istemcinin `client_id` değeri aynı olmamalı: biri bağlandıkça broker diğerini atar.
 
+## Kaybolmaması gereken mesajlar
+
+`publish` broker'ı bekler, yani bağlantı yokken program ilerleyemez. `queue` mesajı teslim alır ve hemen döner. İstemci onu ilk fırsatta, sırasıyla gönderir ve broker alana kadar yeniden dener:
+
+```crystal
+import github.com/cangnss/iyi-mqtt/outbox::{MqttOutbox}
+
+def count_pieces : Nil | MqttError | Cancelled
+  outbox = MqttOutbox.new("pieces.outbox")
+  MqttClient.open("127.0.0.1", outbox: outbox, start_offline: true) do |client|
+    3.times { |i| client.queue("line3/pieces", i.to_s).or_panic }
+  end
+end
+```
+
+Dosya adı verirsen mesaj, `queue` dönmeden önce diske yazılır; program çökse, elektrik kesilse veya yeniden başlasa da sonra gider. Vermezsen yalnızca bellekte durur. `start_offline: true` programı broker'a ulaşılsa da ulaşılmasa da başlatır.
+
+Yeniden başlatmadan sonra, o sırada yolda olan bir mesaj QoS 2 ile bile iki kez ulaşabilir. Önemliyse mesaja bir numara veya saat koy. Bir dosyayı aynı anda tek program kullanabilir.
+
 ## Hatalar
 
 Ağ veya broker bozulduğunda program durmaz. Her metot ya değeri ya da bir `MqttError` döndürür:
@@ -94,8 +113,10 @@ Ağ veya broker bozulduğunda program durmaz. Her metot ya değeri ya da bir `Mq
 | `Connection` | bağlantı yok veya koptu |
 | `Timeout` | broker zamanında cevap vermedi. `publish` sonrasında mesajı alıp almadığı bilinmez |
 | `Refused` | broker reddetti: parola yanlış veya konuya izin yok |
-| `Protocol` | karşıdaki MQTT 3.1.1 konuşmuyor |
+| `Protocol` | karşıdaki MQTT konuşmuyor |
 | `Invalid` | böyle bir çağrı olamaz, örneğin `a/+` konusuna yayın; hiçbir şey gönderilmedi |
+| `Full` | kuyruk dolu; belirtmezsen sınır 100.000 mesaj |
+| `Storage` | kuyruğun dosyasına yazılamadı |
 
 `.or_panic` hata olunca programı bitirir. Açık kalması gereken bir programda bunun yerine cevaba bak:
 
@@ -126,6 +147,44 @@ end
 Broker'ın sertifikası her zaman denetlenir. Kendi sertifikanı nasıl kullanacağını `tls.iyi` anlatır.
 
 **TLS olmadan parola da mesajlar da okunabilir gider.** Güvendiğin ağın dışına çıkan her yerde TLS kullan.
+
+## WebSocket üzerinden
+
+Yalnızca web trafiğine izin veren ağlar için:
+
+```crystal
+import github.com/cangnss/iyi-mqtt/stream::{TcpDialer}
+import github.com/cangnss/iyi-mqtt/web::{WebDialer}
+
+def through_the_web : MqttClient
+  MqttClient.new(WebDialer.new(TcpDialer.new("broker.example", 8080), "/mqtt"))
+end
+```
+
+İçine `TlsDialer` koyarsan şifreli olur. Yolu broker belirler, alışılmışı `/mqtt`'dir.
+
+## MQTT 5.0
+
+```crystal
+import github.com/cangnss/iyi-mqtt/packets::{Version}
+import github.com/cangnss/iyi-mqtt/props::{Properties}
+
+def five : Nil | MqttError | Cancelled
+  MqttClient.open("127.0.0.1", version: Version::V5) do |client|
+    about = Properties.new(content_type: "text/plain", expiry: 60_i64, user: [{"unit", "°C"}])
+    client.publish("plant/1/temperature", "23.5", qos: 1, properties: about).or_panic
+  end
+end
+```
+
+5.0 ile gelenler:
+
+- broker neden reddettiğini söyler: "not authorized", "over quota" gibi,
+- mesajlar özellik taşır: türü, ne zaman geçersiz olacağı, cevabın nereye gideceği ve senin belirlediğin adlar ile değerler,
+- istemci broker'ın söylediği sınırlara uyar: aynı anda giden mesaj sayısı, boyut, QoS,
+- `subscribe`, istemcinin kendi gönderdiklerini (`no_local`) ve broker'ın sakladıklarını (`no_retained`) dışarıda bırakabilir.
+
+Bunlardan birine ihtiyacın yoksa varsayılan 3.1.1'i kullan. Broker'lar ikisini de konuşur.
 
 ## iyi-modbus ile birlikte
 
@@ -158,9 +217,7 @@ iyi run mqtt.iyi -- pub plant/1/temperature 23.5 --qos 1 --host 127.0.0.1
 
 ## Henüz yapamadıkları
 
-- MQTT 5.0. Broker'lar 3.1.1'i de konuşur.
-- WebSocket üzerinden MQTT.
-- Gönderilmemiş mesajları program yeniden başlayınca hatırlamak. Yalnızca bellekte dururlar.
+- MQTT 5.0'dan: konu takma adları (topic alias), abonelik numaraları ve çok adımlı giriş (AUTH).
 - Tek istekte birden çok filtre; her biri için `subscribe` çağır.
 
 Bir mesaj programın belleğine girince broker'a onaylanır. Program bittiğinde `receive` ile alınmamış olanlar kaybolur.
@@ -172,7 +229,22 @@ iyi test test/                                          # standarttaki baytlar v
 pip install paho-mqtt && python3 interop/check.py       # Mosquitto ve Paho; mosquitto ve openssl gerekir
 ```
 
-İkincisi, QoS 2 ile 400 sayı giderken Mosquitto'yu üç kez kapatıp açar ve her birinin sırayla, tam bir kez ulaştığını denetler.
+İkincisi, QoS 2 ile 400 sayı giderken Mosquitto'yu kapatıp açar ve her birinin sırayla, tam bir kez ulaştığını denetler. Ayrıca kuyruğa mesaj yazan bir programı altı kez aniden öldürür ve hiçbir mesajın kaybolmadığını denetler.
+
+## Hız
+
+Saniyedeki 100 baytlık mesaj sayısı; Mosquitto aynı 2 çekirdekli Linux makinede, beş ölçümün ortancası (Python için üç):
+
+| | iyi-mqtt | Paho (Go) | Paho (Python) |
+|---|---|---|---|
+| QoS 1, tek tek | 19.500 | 15.700 | 5.400 |
+| QoS 1, 50'si aynı anda | 151.000 | 48.000 | 10.100 |
+| QoS 0, gönderip alma | 200.300 | 111.500 | 17.800 |
+| Bellek | 14 MB | 14 MB | 116 MB |
+
+MQTT 5.0 ile hız yaklaşık aynıydı. Dosyadan geçen kuyrukta hız saniyede 6.200 mesajdı; yavaş diskte çok daha az olur.
+
+Kütüphaneyi buna bakarak seçme: bir tesis saniyede birkaç yüz mesajı nadiren geçer, üçü de bunu rahatça taşır ve diğerleri yıllardır kullanılıyor. Ölçüm 29 Aralık 2026'da iyi 0.22.0, Mosquitto 2.0.18, paho.mqtt.golang 1.5.0 ve paho-mqtt 2.2.0 ile yapıldı; bu paketin tarafı `bench/speed.iyi` içinde.
 
 ## Lisans
 

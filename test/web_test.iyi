@@ -1,0 +1,130 @@
+# MQTT through a WebSocket, against the server of std/websocket, which is not
+# this package's.
+module test/web_test
+
+import std/http::{Request, Response, Server}
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+import std/websocket::{WebSocket}
+import client::{MqttClient}
+import packets::{ErrorKind, Message, MqttError}
+import stream::{TcpDialer}
+import web::{WebDialer}
+
+# The bytes of *text* from *from* on.
+def cut(text : String, from : Int32, size : Int32) : String
+  String.new(Array(UInt8).new(size) { |i| text.byte_at(from + i) })
+end
+
+test "talks through a WebSocket, however the frames are cut" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  asked = [] of String?
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) do |request|
+        asked << request.header("Authorization")
+        WebSocket.upgrade(request, protocols: ["mqtt"]) do |socket|
+          socket.receive
+          socket.send_binary("\x20\x02\x00\x00")
+          # Sends every message back in pieces, with pings between.
+          size = 1
+          loop do
+            message = socket.receive
+            break if message.nil? || message.is_a?(::Error)
+            data = message.data
+            break if data.byte_at(0) == 0xE0_u8
+            at = 0
+            while at < data.bytesize
+              piece = size < data.bytesize - at ? size : data.bytesize - at
+              socket.send_binary(cut(data, at, piece))
+              at += piece
+              socket.ping("still there?") if size < 100
+              size = size * 2 + 1
+            end
+            size = size % 70000 + 1
+          end
+          nil
+        end
+      end
+      0
+    end
+    client = MqttClient.new(WebDialer.new(TcpDialer.new("127.0.0.1", listener.local_port), "/mqtt", {"Authorization" => "Bearer x"}))
+    client.run do |open|
+      [0, 1, 100, 124, 125, 126, 5000, 65535, 65536, 200000].each do |count|
+        sent = Bytes.new(count) { |i| (i * 31 % 256).to_u8 }
+        open.publish("a", sent).or_panic
+        message = open.receive(5000).or_panic
+        assert message.is_a?(Message) && message.payload == sent, "#{count} bytes"
+      end
+    end.or_panic
+    listener.close
+    0
+  end
+  assert_eq "Bearer x", asked[0]
+end
+
+test "answers a ping, and takes nobody else's handshake" do
+  [true, false].each do |good|
+    listener = IyiSocket.listen("127.0.0.1", 0)
+    pong = Bytes.new(8)
+    group do |g|
+      g.spawn(unit: :same) do
+        socket = listener.accept
+        if socket.is_a?(IyiSocket)
+          asked = socket.read(4096)
+          key = asked.is_a?(String) ? asked.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0] : ""
+          key = "dGhlIHNhbXBsZSBub25jZQ==" unless good
+          socket.write("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: #{WebSocket.accept(key)}\r\n\r\n")
+          if good
+            # The hello, and then a ping and the answer in one go.
+            socket.read(4096)
+            ping = [0x89_u8, 2_u8, 104_u8, 105_u8, 0x82_u8, 4_u8, 0x20_u8, 2_u8, 0_u8, 0_u8]
+            socket.write(Bytes.new(ping.size) { |i| ping[i] })
+            socket.read(pong)
+          end
+          socket.close
+        end
+        0
+      end
+      client = MqttClient.new(WebDialer.new(TcpDialer.new("127.0.0.1", listener.local_port)), timeout_ms: 1000)
+      if good
+        client.run { |_| sleep(50) }.or_panic
+        assert_eq [0x8A_u8, 0x82_u8], [pong[0], pong[1]]
+        assert_eq [104_u8, 105_u8], [pong[6] ^ pong[2], pong[7] ^ pong[3]]
+      else
+        assert_includes assert_error(MqttError) { client.run { |_| nil } }.message, "not to this question"
+      end
+      listener.close
+      0
+    end
+  end
+end
+
+test "refuses an answer that is no WebSocket" do
+  ["HTTP/1.1 404 Not Found\r\n\r\n", "HTTP/1.1 101 Switching\r\n\r\n", "HTTP/1.1 101 Switching\r\nSec-WebSocket-Accept: abc\r\n\r\n", "nonsense\r\n\r\n", "\r\n\r\n", ""].each do |answer|
+    listener = IyiSocket.listen("127.0.0.1", 0)
+    group do |g|
+      g.spawn(unit: :same) do
+        socket = listener.accept
+        if socket.is_a?(IyiSocket)
+          socket.read(4096)
+          socket.write(answer)
+          socket.close
+        end
+        0
+      end
+      client = MqttClient.new(WebDialer.new(TcpDialer.new("127.0.0.1", listener.local_port)), timeout_ms: 1000)
+      assert_eq ErrorKind::Connection, assert_error(MqttError) { client.run { |_| nil } }.kind
+      listener.close
+      0
+    end
+  end
+end
+
+test "refuses a path or a header that cannot be sent" do
+  dialer = TcpDialer.new("127.0.0.1")
+  ["mqtt", "/a b", "/a\r\nX: y"].each { |path| assert_panics("cannot be asked for") { WebDialer.new(dialer, path) } }
+  assert_panics("cannot be sent") { WebDialer.new(dialer, "/", {"X" => "a\r\nY: b"}) }
+end
