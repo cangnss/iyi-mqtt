@@ -1,0 +1,590 @@
+# An MQTT 3.1.1 client.
+#
+#     problem = MqttClient.open("broker.example") do |client|
+#       client.subscribe("plant/+/temperature", qos: 1).or_panic
+#       client.publish("plant/1/temperature", "23.5", qos: 1).or_panic
+#       client.each { |message| puts "#{message.topic}: #{message.text}" }
+#     end
+#     puts problem.message if problem.is_a?(MqttError)
+#
+# `open` connects, runs the block, says goodbye to the broker and closes. It
+# answers why it could not connect; once it has, a lost connection is made
+# again by itself, at first after a second and then at longer and longer
+# pauses up to `max_pause_ms`, and the subscriptions with it.
+#
+# How sure a message is to arrive is its QoS:
+#
+# * 0: sent once, and lost if the connection is. `publish` answers as soon as
+#   it is sent.
+# * 1: `publish` answers when the broker has it, and sends it again after a
+#   lost connection until then, so it may arrive twice.
+# * 2: the same, and it arrives once.
+#
+# A message that came is confirmed to the broker when it is in this program's
+# memory. One the program had not taken with `receive` when it ended is lost.
+#
+# Any number of tasks may use the client at once.
+module client
+
+import std/int
+import std/random::{Random}
+import std/slice::{Bytes, Slice}
+import std/text
+import std/time::{Time}
+import packets::{Ack, AckKind, Connack, ErrorKind, Message, MqttError, Pingresp, Publish, ack_packet, check_qos}
+import packets::{connect_packet, disconnect_packet, invalid, nonsense, packet_size, ping_packet, publish_packet, read_packet}
+import packets::{subscribe_packet, unsubscribe_packet}
+import stream::{ByteStream, Dialer, TcpDialer}
+
+# Something a task waits for. Closing the bell rings it, which a cancelled
+# task can do too.
+class Bell
+  @channel : Channel(Bool)
+
+  def initialize
+    @channel = Channel(Bool).new
+  end
+
+  def ring : Nil
+    @channel.close
+  end
+
+  # Whether it was rung within *ms*, below 0 without limit.
+  def wait(ms : Int32) : Bool | Cancelled
+    if ms < 0
+      got = @channel.receive
+      return got.is_a?(Cancelled) ? got : true
+    end
+    answer = false.as(Bool | Cancelled)
+    select
+    when rung = @channel.receive
+      answer = rung.is_a?(Cancelled) ? rung : true
+    when timeout(ms)
+      nil
+    end
+    answer
+  end
+end
+
+# A request the broker has not answered yet.
+class Pending
+  getter kind : AckKind
+  # What to send again after a lost connection.
+  getter packet : Bytes
+  getter bell : Bell
+  # QoS 2: the broker has the message, and only its number is still in use.
+  property received : Bool
+  property done : Bool
+  property code : Int32
+  property failure : MqttError?
+
+  def initialize(@kind : AckKind, @packet : Bytes)
+    @bell = Bell.new
+    @received = false
+    @done = false
+    @code = 0
+    @failure = nil
+  end
+end
+
+pub class MqttClient
+  getter dialer : Dialer
+  getter client_id : String
+  # Called with why, when the connection is lost or cannot be made again, and
+  # with nil when it is there again.
+  property on_change : Proc(MqttError?, Nil)?
+  @timeout_ms : Int32
+  @keep_alive : Int32
+  @clean_session : Bool
+  @max_pause_ms : Int32
+  @max_packet : Int32
+  @max_waiting : Int32
+  @hello : Bytes
+  @stream : ByteStream?
+  @closed : Bool
+  @buffer : Bytes
+  @filled : Int32
+  @last_id : Int32
+  @pending : Hash(Int32, Pending)
+  @subscriptions : Hash(String, Int32)
+  # The numbers of QoS 2 messages the broker has yet to let go of.
+  @held : Hash(Int32, Bool)
+  @messages : Array(Message)
+  @receivers : Array(Bell)
+  @room : Bell?
+  @writing : Bool
+  @writers : Array(Bell)
+  @sent_at : Float64
+  @heard_at : Float64
+  @pinged_at : Float64?
+
+  def initialize(@dialer : Dialer, *, client_id : String? = nil, username : String? = nil, password : String? = nil, @clean_session : Bool = true, @keep_alive : Int32 = 60, @timeout_ms : Int32 = 10000, will : Message? = nil, @max_pause_ms : Int32 = 30000, @max_packet : Int32 = 1048576, @max_waiting : Int32 = 1000)
+    raise "a session that is to be kept needs a client_id of its own" if !@clean_session && client_id.nil?
+    raise "keep_alive #{@keep_alive} is not 0 to 65535 seconds" if @keep_alive < 0 || @keep_alive > 65535
+    raise "timeout #{@timeout_ms} ms is not positive" if @timeout_ms < 1
+    raise "max pause #{@max_pause_ms} ms is not positive" if @max_pause_ms < 1
+    raise "max packet #{@max_packet} is less than 128 bytes" if @max_packet < 128
+    raise "max waiting #{@max_waiting} is not positive" if @max_waiting < 1
+    @client_id = client_id || "iyi-#{Random.new.hex(8)}"
+    hello = connect_packet(@client_id, @clean_session, @keep_alive, username, password, will)
+    raise hello.reason if hello.is_a?(MqttError)
+    @hello = hello
+    @on_change = nil
+    @stream = nil
+    @closed = false
+    @buffer = Bytes.new(4096)
+    @filled = 0
+    @last_id = 0
+    @pending = {} of Int32 => Pending
+    @subscriptions = {} of String => Int32
+    @held = {} of Int32 => Bool
+    @messages = [] of Message
+    @receivers = [] of Bell
+    @room = nil
+    @writing = false
+    @writers = [] of Bell
+    @sent_at = 0.0
+    @heard_at = 0.0
+    @pinged_at = nil
+  end
+
+  # Runs the block with a client connected to the broker *host*, plain TCP.
+  def self.open(host : String, port : Int32 = 1883, *, client_id : String? = nil, username : String? = nil, password : String? = nil, clean_session : Bool = true, keep_alive : Int32 = 60, timeout_ms : Int32 = 10000, will : Message? = nil, max_pause_ms : Int32 = 30000, &block : MqttClient -> _) : Nil | MqttError | Cancelled
+    new(TcpDialer.new(host, port), client_id: client_id, username: username, password: password, clean_session: clean_session,
+      keep_alive: keep_alive, timeout_ms: timeout_ms, will: will, max_pause_ms: max_pause_ms).run(&block)
+  end
+
+  # Connects, runs the block, and closes. A client runs once.
+  def run(&block : MqttClient -> _) : Nil | MqttError | Cancelled
+    raise "this client was closed" if @closed
+    connect!
+    group do |g|
+      g.spawn(unit: :same) do
+        listen
+        0
+      end
+      g.spawn(unit: :same) do
+        keep_alive
+        0
+      end
+      block.call(self)
+      finish
+      g.cancel_children
+      0
+    end
+    nil
+  end
+
+  def connected? : Bool
+    !@stream.nil?
+  end
+
+  # How many messages came that nobody has taken.
+  def waiting : Int32
+    @messages.size
+  end
+
+  # Sends *text* to *topic*. With *retain* the broker keeps it and gives it to
+  # everybody who subscribes later.
+  def publish(topic : String, text : String, *, qos : Int32 = 0, retain : Bool = false, timeout_ms : Int32 = @timeout_ms) : Nil | MqttError | Cancelled
+    publish(topic, Bytes.new(text.bytesize) { |i| text.byte_at(i) }, qos: qos, retain: retain, timeout_ms: timeout_ms)
+  end
+
+  # The same for bytes. After a timeout with QoS 1 or 2 nobody knows whether
+  # the broker has the message.
+  def publish(topic : String, payload : Bytes, *, qos : Int32 = 0, retain : Bool = false, timeout_ms : Int32 = @timeout_ms) : Nil | MqttError | Cancelled
+    message = Message.new(topic, payload, qos, retain)
+    if qos == 0
+      return write(publish_packet(message, 0)!)
+    end
+    check_qos(qos)!
+    id = next_id!
+    done = ask(id, Pending.new(qos == 1 ? AckKind::Puback : AckKind::Pubcomp, publish_packet(message, id)!), timeout_ms)
+    done.is_a?(Int32) ? nil : done
+  end
+
+  # Asks for the messages to *filter*, where `+` is any one level and `#` at
+  # the end any number of them. Answers the QoS the broker gives, which may be
+  # less than *qos*.
+  def subscribe(filter : String, *, qos : Int32 = 0) : Int32 | MqttError | Cancelled
+    id = next_id!
+    given = ask(id, Pending.new(AckKind::Suback, subscribe_packet(id, filter, qos)!), @timeout_ms)
+    return given unless given.is_a?(Int32)
+    return MqttError.new(ErrorKind::Refused, "the broker refused the subscription to #{filter}", 128) if given == 128
+    @subscriptions[filter] = qos
+    given
+  end
+
+  def unsubscribe(filter : String) : Nil | MqttError | Cancelled
+    id = next_id!
+    packet = unsubscribe_packet(id, filter)!
+    @subscriptions.delete(filter)
+    done = ask(id, Pending.new(AckKind::Unsuback, packet), @timeout_ms)
+    done.is_a?(Int32) ? nil : done
+  end
+
+  # The next message, waiting at most *timeout_ms* for it (below 0: without
+  # limit), or nil when none came. Goes on through lost connections.
+  def receive(timeout_ms : Int32 = -1) : Message | MqttError | Cancelled | Nil
+    deadline = now + timeout_ms
+    while @messages.empty?
+      return MqttError.new(ErrorKind::Connection, "the client was closed") if @closed
+      left = timeout_ms < 0 ? -1 : (deadline - now).to_i32
+      return nil if timeout_ms >= 0 && left < 1
+      bell = Bell.new
+      @receivers << bell
+      rung = bell.wait(left)
+      if rung.is_a?(Cancelled)
+        # Its turn may have come at the same moment: somebody else's then.
+        call_receiver if @receivers.delete(bell).nil?
+        return rung
+      end
+      @receivers.delete(bell) unless rung
+    end
+    message = @messages.shift
+    if (room = @room)
+      @room = nil
+      room.ring
+    end
+    call_receiver unless @messages.empty?
+    message
+  end
+
+  # Calls the block with every message, until the client is closed or the task
+  # cancelled.
+  def each(& : Message -> _) : Nil
+    while true
+      message = receive
+      return unless message.is_a?(Message)
+      yield message
+    end
+  end
+
+  # Ends the waiting of everybody and the connection; `run` does it after its
+  # block.
+  def finish : Nil
+    return if @closed
+    write(disconnect_packet) if connected?
+    @closed = true
+    drop
+    closed = MqttError.new(ErrorKind::Connection, "the client was closed")
+    pending = @pending.values
+    @pending.clear
+    pending.each do |one|
+      one.failure = closed
+      one.bell.ring
+    end
+    receivers = @receivers
+    @receivers = [] of Bell
+    receivers.each { |bell| bell.ring }
+  end
+
+  private def call_receiver : Nil
+    @receivers.shift.ring unless @receivers.empty?
+  end
+
+  private def next_id : Int32 | MqttError
+    return invalid("65535 requests are waiting for the broker already") if @pending.size >= 65535
+    loop do
+      @last_id = @last_id % 65535 + 1
+      break unless @pending.has_key?(@last_id)
+    end
+    @last_id
+  end
+
+  # Sends *pending*, now or once there is a connection again, and waits for
+  # the broker's answer.
+  private def ask(id : Int32, pending : Pending, ms : Int32) : Int32 | MqttError | Cancelled
+    return MqttError.new(ErrorKind::Connection, "the client was closed") if @closed
+    deadline = now + ms
+    @pending[id] = pending
+    # When this fails the connection is lost, and it is sent again on the next.
+    if (stream = @stream)
+      sent = write(pending.packet, stream)
+      if sent.is_a?(Cancelled)
+        @pending.delete(id)
+        return sent
+      end
+    end
+    unless pending.done || pending.failure
+      left = (deadline - now).to_i32
+      rung = left < 1 ? false : pending.bell.wait(left)
+      if rung.is_a?(Cancelled)
+        @pending.delete(id)
+        return rung
+      end
+      unless rung
+        @pending.delete(id)
+        return MqttError.new(ErrorKind::Timeout, "no answer from #{@dialer.name} within #{ms} ms")
+      end
+    end
+    pending.failure || pending.code
+  end
+
+  # Sends one packet whole; tasks take turns. Not when *stream*, which it was
+  # meant for, was lost before its turn came.
+  private def write(packet : Bytes, stream : ByteStream? = @stream) : Nil | MqttError | Cancelled
+    while @writing
+      bell = Bell.new
+      @writers << bell
+      rung = bell.wait(-1)
+      if rung.is_a?(Cancelled)
+        call_writer if @writers.delete(bell).nil?
+        return rung
+      end
+    end
+    if stream.nil? || @stream != stream
+      call_writer
+      return MqttError.new(ErrorKind::Connection, "not connected to #{@dialer.name}")
+    end
+    @writing = true
+    sent = stream.write(packet, @timeout_ms)
+    @writing = false
+    @sent_at = now
+    # Part of it may have gone out, so nothing after it would make sense.
+    drop if !sent.nil? && @stream == stream
+    call_writer
+    sent
+  end
+
+  private def call_writer : Nil
+    @writers.shift.ring unless @writers.empty?
+  end
+
+  # Lets go of the connection. The task that reads notices, and makes a new
+  # one unless the client is closed.
+  private def drop : Nil
+    if (stream = @stream)
+      @stream = nil
+      stream.close
+    end
+  end
+
+  # Connects and says hello. Answers whether the broker still knows this
+  # client.
+  private def connect : Bool | MqttError | Cancelled
+    stream = @dialer.dial(@timeout_ms)!
+    @filled = 0
+    deadline = now + @timeout_ms
+    greeted = greet(stream, deadline)
+    unless greeted.is_a?(Bool)
+      stream.close
+      return greeted
+    end
+    @sent_at = now
+    @heard_at = now
+    @pinged_at = nil
+    @stream = stream
+    greeted
+  end
+
+  private def greet(stream : ByteStream, deadline : Float64) : Bool | MqttError | Cancelled
+    stream.write(@hello, @timeout_ms)!
+    answer = next_packet(stream, deadline)!
+    return nonsense("something else before its answer to the connection") unless answer.is_a?(Connack)
+    return answer.session_present if answer.code == 0
+    why = case answer.code
+          when 1 then "it does not speak MQTT 3.1.1"
+          when 2 then "it does not take the client id #{@client_id}"
+          when 3 then "it is not available"
+          when 4 then "wrong user name or password"
+          when 5 then "not authorized"
+          else        "code #{answer.code}"
+          end
+    MqttError.new(ErrorKind::Refused, "#{@dialer.name} refused the connection: #{why}", answer.code)
+  end
+
+  # The next packet, whole. A *deadline* of nil waits without limit.
+  private def next_packet(stream : ByteStream, deadline : Float64?) : Connack | Publish | Ack | Pingresp | MqttError | Cancelled
+    while true
+      size = packet_size(@buffer, @filled)!
+      unless size.nil?
+        return nonsense("a packet of #{size} bytes, more than the #{@max_packet} of max_packet") if size > @max_packet
+        if @filled >= size
+          packet = read_packet(Bytes.new(size) { |i| @buffer[i] })
+          @filled -= size
+          index = 0
+          while index < @filled
+            @buffer[index] = @buffer[size + index]
+            index += 1
+          end
+          return packet
+        end
+        if size > @buffer.size
+          old = @buffer
+          @buffer = Bytes.new(size) { |i| i < @filled ? old[i] : 0_u8 }
+        end
+      end
+      left = -1
+      if deadline
+        left = (deadline - now).to_i32
+        return MqttError.new(ErrorKind::Timeout, "no answer from #{@dialer.name} within #{@timeout_ms} ms") if left < 1
+      end
+      got = stream.read(@buffer[@filled, @buffer.size - @filled], left)
+      if got.is_a?(MqttError)
+        # A stream may stop waiting now and then.
+        next if got.kind == ErrorKind::Timeout
+        return got
+      end
+      return got if got.is_a?(Cancelled)
+      return MqttError.new(ErrorKind::Connection, "#{@dialer.name} closed the connection") if got == 0
+      @filled += got
+      @heard_at = now
+    end
+  end
+
+  # Reads until the client is closed, and connects again when it has to.
+  private def listen : Nil
+    until @closed
+      stream = @stream
+      if stream
+        why = converse(stream)
+        return if @closed
+        # Closed by another task, reading answers `Cancelled` as well.
+        return if why.is_a?(Cancelled) && @stream == stream
+        drop if @stream == stream
+        changed(why.is_a?(MqttError) ? why : MqttError.new(ErrorKind::Connection, "the connection to #{@dialer.name} was lost"))
+      end
+      return if reconnect.is_a?(Cancelled)
+    end
+  end
+
+  private def changed(why : MqttError?) : Nil
+    if (told = @on_change)
+      told.call(why)
+    end
+  end
+
+  private def reconnect : Nil | Cancelled
+    pause = 1000
+    pause = @max_pause_ms if pause > @max_pause_ms
+    random = Random.new
+    until @closed
+      # Not everybody at the same moment, when a broker comes back.
+      slept = sleep(pause // 2 + random.rand(pause // 2 + 1))
+      return slept if slept.is_a?(Cancelled)
+      return nil if @closed
+      known = connect
+      return known if known.is_a?(Cancelled)
+      if known.is_a?(Bool)
+        resume(known)
+        changed(nil)
+        return nil
+      end
+      changed(known)
+      pause = pause > @max_pause_ms // 2 ? @max_pause_ms : pause * 2
+    end
+    nil
+  end
+
+  # Takes up what the lost connection left. With *known* the broker has kept
+  # the subscriptions, and how far each message had come.
+  private def resume(known : Bool) : Nil
+    left = @pending.to_a
+    unless known
+      @held.clear
+      @subscriptions.to_a.each do |filter, qos|
+        id = next_id
+        return if id.is_a?(MqttError)
+        packet = subscribe_packet(id, filter, qos)
+        next if packet.is_a?(MqttError)
+        @pending[id] = Pending.new(AckKind::Suback, packet)
+        return unless write(packet).nil?
+      end
+    end
+    left.each do |id, pending|
+      next if pending.done
+      if pending.received
+        # A broker that forgot has nothing to let go of, and had the message.
+        if known
+          return unless write(ack_packet(AckKind::Pubrel, id)).nil?
+        else
+          settle(id, 0)
+        end
+        next
+      end
+      packet = pending.packet
+      if known && packet[0] >> 4 == 3_u8
+        packet = Bytes.new(packet.size) { |i| i == 0 ? packet[0] | 8_u8 : packet[i] }
+      end
+      return unless write(packet).nil?
+    end
+  end
+
+  # Handles what the broker sends, until something goes wrong.
+  private def converse(stream : ByteStream) : MqttError | Cancelled
+    while true
+      packet = next_packet(stream, nil)
+      case packet
+      in Publish              then take(packet)
+      in Ack                  then acknowledge(packet)
+      in Pingresp             then @pinged_at = nil
+      in Connack              then return nonsense("a second answer to the connection")
+      in MqttError, Cancelled then return packet
+      end
+      return MqttError.new(ErrorKind::Connection, "the connection to #{@dialer.name} was lost") if @stream != stream
+    end
+  end
+
+  private def take(publish : Publish) : Nil
+    qos = publish.message.qos
+    unless qos == 2 && @held.has_key?(publish.id)
+      # A program that is slower than its messages holds the broker back.
+      while @messages.size >= @max_waiting && !@closed
+        room = Bell.new
+        @room = room
+        return if room.wait(-1).is_a?(Cancelled)
+      end
+      @messages << publish.message
+      call_receiver
+      @held[publish.id] = true if qos == 2
+    end
+    write(ack_packet(qos == 1 ? AckKind::Puback : AckKind::Pubrec, publish.id)) if qos > 0
+  end
+
+  private def acknowledge(ack : Ack) : Nil
+    if ack.kind == AckKind::Pubrel
+      @held.delete(ack.id)
+      write(ack_packet(AckKind::Pubcomp, ack.id))
+      return
+    end
+    pending = @pending[ack.id]?
+    if ack.kind == AckKind::Pubrec
+      pending.received = true if pending && pending.kind == AckKind::Pubcomp
+      # Also for one nobody waits for any more, or the broker keeps it.
+      write(ack_packet(AckKind::Pubrel, ack.id))
+      return
+    end
+    settle(ack.id, ack.code) if pending && pending.kind == ack.kind
+  end
+
+  private def settle(id : Int32, code : Int32) : Nil
+    if (pending = @pending.delete(id))
+      pending.code = code
+      pending.done = true
+      pending.bell.ring
+    end
+  end
+
+  # Tells the broker now and then that this client is there, and notices when
+  # the broker is not.
+  private def keep_alive : Nil
+    return if @keep_alive == 0
+    period = @keep_alive * 1000
+    until @closed
+      return if sleep(period // 8).is_a?(Cancelled)
+      next if @stream.nil?
+      if (pinged = @pinged_at)
+        # Not while the reading stands still for want of room.
+        drop if @room.nil? && @heard_at < pinged && now - pinged > (period < @timeout_ms ? period : @timeout_ms)
+      elsif now - @sent_at >= period // 2 || now - @heard_at >= period // 2
+        @pinged_at = now
+        return if write(ping_packet).is_a?(Cancelled)
+      end
+    end
+  end
+
+  private def now : Float64
+    Time.monotonic.total_milliseconds
+  end
+end

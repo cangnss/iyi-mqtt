@@ -1,0 +1,122 @@
+# Packets against the bytes of the OASIS standard MQTT 3.1.1, and what must
+# never be sent or taken.
+module test/packets_test
+
+import std/int
+import std/random::{Random}
+import std/slice::{Bytes, Slice}
+import std/text
+import packets::{Ack, AckKind, Connack, ErrorKind, Message, MqttError, Pingresp, Publish, ack_packet, check_filter, check_topic}
+import packets::{connect_packet, disconnect_packet, matches?, packet_size, ping_packet, publish_packet, read_packet, subscribe_packet, unsubscribe_packet}
+
+def bytes(text : String) : Bytes
+  parts = text.split(" ")
+  Bytes.new(parts.size) { |i| parts[i].to_i(16).to_u8 }
+end
+
+def said(text : String) : Bytes
+  Bytes.new(text.bytesize) { |i| text.byte_at(i) }
+end
+
+test "says hello" do
+  assert_eq "100d00044d5154540402003c000161", connect_packet("a", true, 60, nil, nil, nil).or_panic.hexstring
+  # Everything at once: section 3.1's flags are user, password, will retain,
+  # will QoS 1, will, and a session that is kept.
+  whole = connect_packet("a", false, 10, "u", "p", Message.new("w", said("x"), 1, true)).or_panic
+  assert_eq "101900044d51545404ec000a000161000177000178000175000170", whole.hexstring
+end
+
+test "refuses a hello that cannot be" do
+  assert_error(MqttError) { connect_packet("a", true, 60, nil, "secret", nil) }
+  assert_error(MqttError) { connect_packet("a\0b", true, 60, nil, nil, nil) }
+  assert_error(MqttError) { connect_packet("a", true, 60, nil, nil, Message.new("w/#", said("x"))) }
+  assert_error(MqttError) { connect_packet("a", true, 60, nil, nil, Message.new("w", Bytes.new(65536))) }
+end
+
+test "makes the other packets" do
+  assert_eq "30070003612f626869", publish_packet(Message.new("a/b", said("hi")), 0).or_panic.hexstring
+  assert_eq "3b090003612f62000a6869", publish_packet(Message.new("a/b", said("hi"), 1, true), 10, true).or_panic.hexstring
+  assert_eq "8208000a0003612f6201", subscribe_packet(10, "a/b", 1).or_panic.hexstring
+  assert_eq "a207000a0003612f62", unsubscribe_packet(10, "a/b").or_panic.hexstring
+  assert_eq "6202000a", ack_packet(AckKind::Pubrel, 10).hexstring
+  assert_eq "c000", ping_packet.hexstring
+  assert_eq "e000", disconnect_packet.hexstring
+end
+
+test "counts lengths as the standard's table does" do
+  { {"30 00", 2}, {"30 7F", 129}, {"30 80 01", 131}, {"30 FF 7F", 16386}, {"30 80 80 01", 16388}, {"30 FF FF FF 7F", 268435460} }.to_a.each do |text, size|
+    start = bytes(text)
+    assert_eq size, packet_size(start, start.size).or_panic
+  end
+  assert_eq nil, packet_size(bytes("30 80"), 2).or_panic
+  assert_eq nil, packet_size(bytes("30"), 1).or_panic
+  assert_error(MqttError) { packet_size(bytes("30 80 80 80 80"), 5) }
+end
+
+test "reads what it wrote, whatever the size" do
+  [0, 1, 120, 121, 122, 16376, 16377, 70000].each do |size|
+    packet = publish_packet(Message.new("a/b", Bytes.new(size) { |i| (i % 251).to_u8 }, 1), 7).or_panic
+    assert_eq packet.size, packet_size(packet, packet.size).or_panic
+    read = read_packet(packet).or_panic
+    if read.is_a?(Publish)
+      assert_eq 7, read.id
+      assert_eq size, read.message.payload.size
+      assert_eq "a/b", read.message.topic
+    else
+      assert false, "a message"
+    end
+  end
+end
+
+test "reads the broker's answers" do
+  hello = read_packet(bytes("20 02 01 00")).or_panic.as(Connack)
+  assert hello.session_present && hello.code == 0
+  assert_eq 5, read_packet(bytes("20 02 00 05")).or_panic.as(Connack).code
+  ack = read_packet(bytes("50 02 01 02")).or_panic.as(Ack)
+  assert_eq AckKind::Pubrec, ack.kind
+  assert_eq 258, ack.id
+  assert_eq 128, read_packet(bytes("90 03 00 01 80")).or_panic.as(Ack).code
+  assert read_packet(bytes("D0 00")).is_a?(Pingresp)
+end
+
+test "refuses what is not MQTT" do
+  ["00 00", "10 00", "20 02 02 00", "20 01 00", "40 02 00 00", "41 02 00 01", "60 02 00 01", "90 02 00 01", "90 03 00 01 03",
+   "D0 01 00", "F0 00", "36 05 00 01 61 00 01", "30 00", "30 02 00 05", "32 03 00 01 61", "32 05 00 01 61 00 00", "30 02 00 00",
+   "30 03 00 01 23", "30 03 00 01 FF"].each do |text|
+    assert_eq ErrorKind::Protocol, assert_error(MqttError) { read_packet(bytes(text)) }.kind
+  end
+end
+
+test "reads 50000 random packets without a panic" do
+  random = Random.new(1_u64)
+  50000.times do
+    size = random.rand(40)
+    packet = Bytes.new(2 + size) { |i| i == 1 ? size.to_u8 : random.rand(256).to_u8 }
+    packet[0] = [0x20, 0x30, 0x32, 0x34, 0x40, 0x90][random.rand(6)].to_u8 if random.rand(4) > 0
+    packet[2] = 0_u8 if size > 0 && random.rand(2) == 0
+    read_packet(packet)
+    packet_size(packet, packet.size)
+  end
+end
+
+test "knows topics from filters" do
+  ["a", "/", "a/b c", "sıcaklık/€/😀", "$SYS/x"].each { |topic| assert_eq nil, check_topic(topic) }
+  ["", "a/+", "#", "a\0"].each { |topic| assert_error(MqttError) { check_topic(topic) } }
+  ["#", "+", "a/#", "+/a/+", "/+", "/"].each { |filter| assert_eq nil, check_filter(filter) }
+  ["", "a#", "a/#/b", "a+", "+a/b", "##"].each { |filter| assert_error(MqttError) { check_filter(filter) } }
+  # Cut short, too long for what it says, half of a pair, beyond the last.
+  ["C3", "C0 80", "E0 80 80", "ED A0 80", "F4 90 80 80", "80", "FF"].each do |text|
+    assert_error(MqttError) { check_topic(String.new(bytes(text).to_a)) }
+  end
+  assert_error(MqttError) { check_topic("a" * 65536) }
+end
+
+test "matches as section 4.7 says" do
+  [{"sport/tennis/player1/#", "sport/tennis/player1"}, {"sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon"},
+   {"sport/#", "sport"}, {"#", "a/b"}, {"sport/tennis/+", "sport/tennis/player1"}, {"+/+", "/finance"}, {"/+", "/finance"},
+   {"sport/+", "sport/"}, {"$SYS/#", "$SYS/a"}, {"$SYS/monitor/+", "$SYS/monitor/Clients"},
+  ].each { |filter, topic| assert matches?(filter, topic), "#{filter} takes #{topic}" }
+  [{"sport/tennis/+", "sport/tennis/player1/ranking"}, {"sport/+", "sport"}, {"+", "/finance"}, {"#", "$SYS/a"},
+   {"+/monitor/Clients", "$SYS/monitor/Clients"}, {"a", "A"}, {"a/b", "a"},
+  ].each { |filter, topic| assert !matches?(filter, topic), "#{filter} does not take #{topic}" }
+end

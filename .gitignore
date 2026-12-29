@@ -1,0 +1,6 @@
+/bin/
+/build/
+.DS_Store
+__pycache__/
+/mqtt
+go.sum

@@ -1,0 +1,386 @@
+# The MQTT 3.1.1 wire format: making packets, reading them, and the one error
+# type the package answers. No sockets here, so all of it can be tested
+# against the bytes in the OASIS standard.
+#
+# A packet is a type and flags (1 byte), the length of the rest (1 to 4 bytes,
+# seven bits each, the lowest first), and the rest. Numbers are big-endian;
+# text is its length in two bytes and then UTF-8.
+module packets
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+
+# The most the rest of a packet can be.
+pub MAX_REMAINING = 268435455
+
+# What sort of failure an `MqttError` is.
+pub enum ErrorKind
+  # The arguments cannot make a valid packet; nothing was sent.
+  Invalid
+  # The connection could not be made, or was lost.
+  Connection
+  # The broker did not answer in time.
+  Timeout
+  # The broker sent something that is not MQTT.
+  Protocol
+  # The broker understood and said no; see `code`.
+  Refused
+end
+
+# Every failure of the package.
+pub struct MqttError
+  getter kind : ErrorKind
+  getter reason : String
+  # What the broker answered, 0 unless `kind` is `Refused`: for a connection
+  # 1 to 5, for a subscription 128.
+  getter code : Int32
+
+  def initialize(@kind : ErrorKind, @reason : String, @code : Int32 = 0)
+  end
+end
+
+impl Error for MqttError
+  def message : String
+    "mqtt: #{reason}"
+  end
+end
+
+pub def invalid(reason : String) : MqttError
+  MqttError.new(ErrorKind::Invalid, reason)
+end
+
+pub def nonsense(reason : String) : MqttError
+  MqttError.new(ErrorKind::Protocol, "the broker sent #{reason}")
+end
+
+# A message, received or to be left as a will.
+pub struct Message
+  getter topic : String
+  getter payload : Bytes
+  getter qos : Int32
+  # Received: it was kept by the broker from before the subscription.
+  # Sent: the broker is to keep it for later subscribers.
+  getter retained : Bool
+
+  def initialize(@topic : String, @payload : Bytes, @qos : Int32 = 0, @retained : Bool = false)
+  end
+
+  # The payload as text. Bytes that are not UTF-8 stay as they came.
+  def text : String
+    String.new(payload.to_a)
+  end
+end
+
+# What the broker sends.
+
+pub struct Connack
+  getter session_present : Bool
+  getter code : Int32
+
+  def initialize(@session_present : Bool, @code : Int32)
+  end
+end
+
+pub struct Publish
+  getter message : Message
+  # 0 for QoS 0, which has none.
+  getter id : Int32
+
+  def initialize(@message : Message, @id : Int32)
+  end
+end
+
+pub enum AckKind
+  Puback
+  Pubrec
+  Pubrel
+  Pubcomp
+  Unsuback
+  Suback
+end
+
+pub struct Ack
+  getter kind : AckKind
+  getter id : Int32
+  # The QoS a subscription was given, or 128 for no; 0 for the others.
+  getter code : Int32
+
+  def initialize(@kind : AckKind, @id : Int32, @code : Int32 = 0)
+  end
+end
+
+pub struct Pingresp
+end
+
+# Writes the pieces of a packet.
+class Writer
+  getter bytes : Array(UInt8)
+
+  def initialize
+    @bytes = [] of UInt8
+  end
+
+  def byte(value : Int32) : Nil
+    @bytes << value.to_u8
+  end
+
+  def number(value : Int32) : Nil
+    @bytes << (value >> 8).to_u8
+    @bytes << (value & 0xFF).to_u8
+  end
+
+  def text(value : String) : Nil
+    number(value.bytesize)
+    value.bytesize.times { |i| @bytes << value.byte_at(i) }
+  end
+
+  def raw(value : Bytes) : Nil
+    value.each { |one| @bytes << one }
+  end
+
+  # The packet with this first byte and what was written as the rest.
+  def packet(first : Int32) : Bytes | MqttError
+    size = @bytes.size
+    return invalid("a packet of #{size} bytes is more than MQTT allows") if size > MAX_REMAINING
+    head = [first.to_u8]
+    left = size
+    loop do
+      digit = left % 128
+      left = left // 128
+      head << (left > 0 ? digit | 128 : digit).to_u8
+      break if left == 0
+    end
+    Bytes.new(head.size + size) { |i| i < head.size ? head[i] : @bytes[i - head.size] }
+  end
+end
+
+# Why *text* cannot be sent as MQTT text, or nil.
+def flaw(text : String) : String?
+  return "longer than 65535 bytes" if text.bytesize > 65535
+  index = 0
+  while index < text.bytesize
+    first = text.byte_at(index).to_i32
+    return "holding a zero byte" if first == 0
+    more, least = first < 0x80 ? {0, 0} : first >= 0xC2 && first < 0xE0 ? {1, 0x80} : first >= 0xE0 && first < 0xF0 ? {2, 0x800} : first >= 0xF0 && first < 0xF5 ? {3, 0x10000} : {-1, 0}
+    return "not UTF-8" if more < 0 || index + more >= text.bytesize
+    code = more == 0 ? first : first & (0x3F >> more)
+    more.times do |i|
+      byte = text.byte_at(index + 1 + i).to_i32
+      return "not UTF-8" if byte & 0xC0 != 0x80
+      code = code * 64 + (byte & 0x3F)
+    end
+    return "not UTF-8" if code < least || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000)
+    index += 1 + more
+  end
+  nil
+end
+
+# Whether *topic* can be published to; the reason if not.
+pub def check_topic(topic : String) : Nil | MqttError
+  return invalid("a topic is not empty") if topic == ""
+  return invalid("the topic #{topic} has a wildcard, which only subscriptions may") if topic.includes?("+") || topic.includes?("#")
+  problem = flaw(topic)
+  problem.nil? ? nil : invalid("a topic #{problem} cannot be sent")
+end
+
+# Whether *filter* can be subscribed to; the reason if not.
+pub def check_filter(filter : String) : Nil | MqttError
+  return invalid("a topic filter is not empty") if filter == ""
+  problem = flaw(filter)
+  return invalid("a topic filter #{problem} cannot be sent") unless problem.nil?
+  levels = filter.split("/")
+  levels.each_with_index do |level, i|
+    next if level == "+" || (level == "#" && i == levels.size - 1)
+    return invalid("in #{filter}, # stands alone and last, and + alone between slashes") if level.includes?("+") || level.includes?("#")
+  end
+  nil
+end
+
+# Whether a message to *topic* goes to a subscription to *filter*.
+pub def matches?(filter : String, topic : String) : Bool
+  wanted = filter.split("/")
+  levels = topic.split("/")
+  # The broker's own topics are not for a wildcard at the start.
+  return false if topic.starts_with?("$") && (wanted[0] == "+" || wanted[0] == "#")
+  wanted.each_with_index do |level, i|
+    return true if level == "#"
+    return false if i >= levels.size
+    return false if level != "+" && level != levels[i]
+  end
+  wanted.size == levels.size
+end
+
+pub def check_qos(qos : Int32) : Nil | MqttError
+  qos < 0 || qos > 2 ? invalid("QoS #{qos} is not 0, 1 or 2") : nil
+end
+
+pub def connect_packet(client_id : String, clean_session : Bool, keep_alive : Int32, username : String?, password : String?, will : Message?) : Bytes | MqttError
+  [client_id, username, password].each do |one|
+    problem = one.nil? ? nil : flaw(one)
+    return invalid("a client id, user name or password #{problem} cannot be sent") unless problem.nil?
+  end
+  return invalid("a password needs a user name") if username.nil? && !password.nil?
+  flags = clean_session ? 2 : 0
+  writer = Writer.new
+  unless will.nil?
+    check_topic(will.topic)!
+    check_qos(will.qos)!
+    return invalid("a will is at most 65535 bytes") if will.payload.size > 65535
+    flags |= 4 | (will.qos << 3) | (will.retained ? 32 : 0)
+  end
+  flags |= 128 unless username.nil?
+  flags |= 64 unless password.nil?
+  writer.text("MQTT")
+  writer.byte(4)
+  writer.byte(flags)
+  writer.number(keep_alive)
+  writer.text(client_id)
+  unless will.nil?
+    writer.text(will.topic)
+    writer.number(will.payload.size)
+    writer.raw(will.payload)
+  end
+  writer.text(username) unless username.nil?
+  writer.text(password) unless password.nil?
+  writer.packet(0x10)
+end
+
+pub def publish_packet(message : Message, id : Int32, again : Bool = false) : Bytes | MqttError
+  check_topic(message.topic)!
+  check_qos(message.qos)!
+  writer = Writer.new
+  writer.text(message.topic)
+  writer.number(id) if message.qos > 0
+  writer.raw(message.payload)
+  writer.packet(0x30 | (again ? 8 : 0) | (message.qos << 1) | (message.retained ? 1 : 0))
+end
+
+pub def subscribe_packet(id : Int32, filter : String, qos : Int32) : Bytes | MqttError
+  check_filter(filter)!
+  check_qos(qos)!
+  writer = Writer.new
+  writer.number(id)
+  writer.text(filter)
+  writer.byte(qos)
+  writer.packet(0x82)
+end
+
+pub def unsubscribe_packet(id : Int32, filter : String) : Bytes | MqttError
+  check_filter(filter)!
+  writer = Writer.new
+  writer.number(id)
+  writer.text(filter)
+  writer.packet(0xA2)
+end
+
+pub def ack_packet(kind : AckKind, id : Int32) : Bytes
+  first = case kind
+          in AckKind::Puback   then 0x40
+          in AckKind::Pubrec   then 0x50
+          in AckKind::Pubrel   then 0x62
+          in AckKind::Pubcomp  then 0x70
+          in AckKind::Suback   then 0x90
+          in AckKind::Unsuback then 0xB0
+          end
+  bytes = Bytes.new(4)
+  bytes[0] = first.to_u8
+  bytes[1] = 2_u8
+  bytes[2] = (id >> 8).to_u8
+  bytes[3] = (id & 0xFF).to_u8
+  bytes
+end
+
+pub def ping_packet : Bytes
+  Bytes.new(2) { |i| i == 0 ? 0xC0_u8 : 0_u8 }
+end
+
+pub def disconnect_packet : Bytes
+  Bytes.new(2) { |i| i == 0 ? 0xE0_u8 : 0_u8 }
+end
+
+private def from_broker?(first : Int32) : Bool
+  first >> 4 == 3 || [0x20, 0x40, 0x50, 0x62, 0x70, 0x90, 0xB0, 0xD0].includes?(first)
+end
+
+# The size of the packet whose start *bytes* holds, *filled* bytes of it, or
+# nil when more are needed to say.
+pub def packet_size(bytes : Bytes, filled : Int32) : Int32 | MqttError | Nil
+  # Something else that listens there, a web server say, shows at once: what
+  # it says must not be taken for a length to wait for.
+  if filled > 0 && !from_broker?(bytes[0].to_i32)
+    return nonsense("the byte #{bytes[0]}, which starts no packet of a broker")
+  end
+  size = 0
+  scale = 1
+  (1..4).each do |index|
+    return nil if index >= filled
+    digit = bytes[index].to_i32
+    size += (digit & 127) * scale
+    return 1 + index + size if digit < 128
+    scale *= 128
+  end
+  nonsense("a length that does not end")
+end
+
+# Reads one whole packet from the broker.
+pub def read_packet(bytes : Bytes) : Connack | Publish | Ack | Pingresp | MqttError
+  start = 1
+  while bytes[start] >= 128_u8
+    start += 1
+  end
+  start += 1
+  rest = bytes[start, bytes.size - start]
+  first = bytes[0].to_i32
+  return read_publish(first & 15, rest) if first >> 4 == 3
+  return read_suback(rest) if first == 0x90
+  if first == 0xD0
+    return rest.size == 0 ? Pingresp.new : nonsense("a ping answer with something in it")
+  end
+  return nonsense("packet type #{first >> 4} with flags #{first & 15}") unless from_broker?(first)
+  return nonsense("a packet of type #{first >> 4} with #{rest.size} bytes, not 2") if rest.size != 2
+  if first == 0x20
+    return nonsense("a connection answer with flags #{rest[0]}") if rest[0] > 1_u8
+    return Connack.new(rest[0] == 1_u8, rest[1].to_i32)
+  end
+  id = number_at(rest, 0)
+  return nonsense("a packet with the number 0") if id == 0
+  kind = case first
+         when 0x40 then AckKind::Puback
+         when 0x50 then AckKind::Pubrec
+         when 0x62 then AckKind::Pubrel
+         when 0x70 then AckKind::Pubcomp
+         else           AckKind::Unsuback
+         end
+  Ack.new(kind, id)
+end
+
+def number_at(bytes : Bytes, index : Int32) : Int32
+  bytes[index].to_i32 * 256 + bytes[index + 1].to_i32
+end
+
+def read_suback(rest : Bytes) : Ack | MqttError
+  # One filter is asked at a time, so one code comes back.
+  return nonsense("a subscription answer of #{rest.size} bytes, not 3") if rest.size != 3
+  code = rest[2].to_i32
+  return nonsense("the subscription code #{code}") if code > 2 && code != 128
+  Ack.new(AckKind::Suback, number_at(rest, 0), code)
+end
+
+def read_publish(flags : Int32, rest : Bytes) : Publish | MqttError
+  qos = (flags >> 1) & 3
+  return nonsense("a message with QoS 3") if qos == 3
+  return nonsense("a message without a topic") if rest.size < 2
+  size = number_at(rest, 0)
+  start = 2 + size + (qos > 0 ? 2 : 0)
+  return nonsense("a message cut short") if rest.size < start
+  topic = String.new(rest[2, size].to_a)
+  return nonsense("a message to a topic that cannot be") if check_topic(topic).is_a?(MqttError)
+  id = 0
+  if qos > 0
+    id = number_at(rest, 2 + size)
+    return nonsense("a message with the number 0") if id == 0
+  end
+  payload = Bytes.new(rest.size - start) { |i| rest[start + i] }
+  Publish.new(Message.new(topic, payload, qos, flags & 1 == 1), id)
+end

@@ -1,0 +1,77 @@
+# What carries the bytes: the interface the client talks through, and the
+# plain TCP kind of it. `tls` has the encrypted one.
+module stream
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket, SocketError}
+import packets::{ErrorKind, MqttError}
+
+# An open connection.
+pub abstract class ByteStream
+  # Waits for bytes, at most *ms* (below 0: without limit), and puts what
+  # there is in *buffer*. 0 is the other end having closed.
+  abstract def read(buffer : Bytes, ms : Int32) : Int32 | MqttError | Cancelled
+  # Sends all of *bytes*.
+  abstract def write(bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+  abstract def close : Nil
+end
+
+# Something that can be connected to, again after each loss.
+pub abstract class Dialer
+  # The broker's address, for messages.
+  abstract def name : String
+  abstract def dial(ms : Int32) : ByteStream | MqttError | Cancelled
+end
+
+pub class TcpDialer < Dialer
+  getter host : String
+  getter port : Int32
+
+  def initialize(@host : String, @port : Int32 = 1883)
+    raise "port #{@port} is not 1 to 65535" if @port < 1 || @port > 65535
+  end
+
+  def name : String
+    "#{@host}:#{@port}"
+  end
+
+  def dial(ms : Int32) : ByteStream | MqttError | Cancelled
+    socket = connected(@host, @port, ms)
+    socket.is_a?(IyiSocket) ? TcpStream.new(socket) : socket
+  end
+end
+
+class TcpStream < ByteStream
+  @socket : IyiSocket
+
+  def initialize(@socket : IyiSocket)
+  end
+
+  def read(buffer : Bytes, ms : Int32) : Int32 | MqttError | Cancelled
+    @socket.read_timeout_ms = ms < 0 ? nil : ms
+    got = @socket.read(buffer)
+    got.is_a?(SocketError) ? lost(got) : got
+  end
+
+  def write(bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+    @socket.write_timeout_ms = ms
+    sent = @socket.write(bytes)
+    return lost(sent) if sent.is_a?(SocketError)
+    return sent if sent.is_a?(Cancelled)
+    nil
+  end
+
+  def close : Nil
+    @socket.close unless @socket.closed?
+  end
+end
+
+pub def connected(host : String, port : Int32, ms : Int32) : IyiSocket | MqttError | Cancelled
+  socket = IyiSocket.connect(host, port, timeout_ms: ms)
+  socket.is_a?(SocketError) ? lost(socket) : socket
+end
+
+private def lost(error : SocketError) : MqttError
+  MqttError.new(error.timed_out? ? ErrorKind::Timeout : ErrorKind::Connection, error.message)
+end

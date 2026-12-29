@@ -1,0 +1,76 @@
+# What check.py has this client do with a real broker.
+module interop/worker
+
+import std/int
+import std/file::{File}
+import std/slice::{Bytes, Slice}
+import std/text
+import std/tls::{TlsConfig}
+import std/x509::{Certificate}
+import client::{MqttClient}
+import packets::{Message, MqttError}
+import stream::{TcpDialer}
+import tls::{TlsDialer}
+
+port = Program.args[1].to_i
+
+def taken(client : MqttClient) : Message
+  message = client.receive(10000).or_panic
+  message.is_a?(Message) ? message : raise "no message came"
+end
+
+case Program.args[0]
+when "round"
+  if Program.args.size > 2
+    config = TlsConfig.new
+    config.roots = Certificate.from_pem(File.read(Program.args[2])).or_panic
+    client = MqttClient.new(TlsDialer.new("localhost", port, config))
+  else
+    client = MqttClient.new(TcpDialer.new("127.0.0.1", port))
+  end
+  client.run do |open|
+    assert_eq 2, open.subscribe("round/#", qos: 2).or_panic
+    [0, 1, 127, 128, 16383, 70000, 900000].each do |size|
+      3.times do |qos|
+        sent = Bytes.new(size) { |i| (i * 7 % 256).to_u8 }
+        open.publish("round/#{qos}", sent, qos: qos).or_panic
+        message = taken(open)
+        assert_eq qos, message.qos
+        assert_eq "round/#{qos}", message.topic
+        assert message.payload == sent, "#{size} bytes came back changed"
+      end
+    end
+    open.unsubscribe("round/#").or_panic
+    open.publish("round/1", "x", qos: 1).or_panic
+    assert_eq nil, open.receive(100).or_panic
+  end.or_panic
+when "numbers"
+  # Numbers in order, while check.py switches the broker off and on.
+  MqttClient.open("127.0.0.1", port, client_id: "numbers", clean_session: false, max_pause_ms: 200) do |client|
+    400.times do |i|
+      client.publish("numbers", i.to_s, qos: 2, timeout_ms: 30000).or_panic
+      sleep(5)
+    end
+  end.or_panic
+when "listen"
+  # Keeps its session, and takes until the last number.
+  MqttClient.open("127.0.0.1", port, client_id: "listener", clean_session: false, max_pause_ms: 200) do |client|
+    client.subscribe("numbers", qos: 2).or_panic
+    loop do
+      message = client.receive(30000).or_panic
+      break unless message.is_a?(Message)
+      puts message.text
+      STDOUT.flush
+      break if message.text == "399"
+    end
+  end.or_panic
+when "will"
+  will = Message.new("will", Bytes.new(4) { |i| "gone".byte_at(i) }, 1)
+  MqttClient.open("127.0.0.1", port, will: will) do |_client|
+    puts "ready"
+    STDOUT.flush
+    sleep(60000)
+  end.or_panic
+else
+  raise "unknown"
+end

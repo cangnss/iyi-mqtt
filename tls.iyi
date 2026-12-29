@@ -1,0 +1,90 @@
+# MQTT over TLS, port 8883.
+#
+#     MqttClient.open(TlsDialer.new("broker.example")) { |client| … }
+#
+# The broker's certificate is always checked: its issuer against
+# `config.roots` (the operating system's when nil), its name against the host,
+# and its dates. There is no switch to turn that off. Set `config.identity`
+# for a broker that asks the client for a certificate.
+#
+# A module of its own, so that a program without it does not carry TLS.
+module tls
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+import std/time::{Time}
+import std/tls::{TlsClient, TlsConfig, TlsConnection, TlsError}
+import packets::{ErrorKind, MqttError}
+import stream::{ByteStream, Dialer, connected}
+
+pub class TlsDialer < Dialer
+  getter host : String
+  getter port : Int32
+  @config : TlsConfig
+
+  def initialize(@host : String, @port : Int32 = 8883, @config : TlsConfig = TlsConfig.new)
+    raise "port #{@port} is not 1 to 65535" if @port < 1 || @port > 65535
+  end
+
+  def name : String
+    "#{@host}:#{@port} (TLS)"
+  end
+
+  def dial(ms : Int32) : ByteStream | MqttError | Cancelled
+    deadline = Time.monotonic.total_milliseconds + ms
+    socket = connected(@host, @port, ms)
+    return socket unless socket.is_a?(IyiSocket)
+    left = (deadline - Time.monotonic.total_milliseconds).to_i32
+    connection = TlsClient.over(socket, @host, @config, left < 1 ? 1 : left)
+    return failed(connection) if connection.is_a?(TlsError)
+    TlsStream.new(connection, socket)
+  end
+end
+
+class TlsStream < ByteStream
+  @connection : TlsConnection
+  @socket : IyiSocket
+  @reading : Bool
+
+  def initialize(@connection : TlsConnection, @socket : IyiSocket)
+    @reading = false
+  end
+
+  def read(buffer : Bytes, ms : Int32) : Int32 | MqttError | Cancelled
+    @connection.read_timeout_ms = ms < 0 ? nil : ms
+    @reading = true
+    got = @connection.read(buffer.size)
+    @reading = false
+    return failed(got) if got.is_a?(TlsError)
+    index = 0
+    while index < got.bytesize
+      buffer[index] = got.byte_at(index)
+      index += 1
+    end
+    got.bytesize
+  end
+
+  def write(bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+    @connection.write_timeout_ms = ms
+    sent = @connection.write(bytes.to_a)
+    return failed(sent) if sent.is_a?(TlsError)
+    nil
+  end
+
+  def close : Nil
+    if @reading
+      # A TLS goodbye waits for the other side's, and two tasks cannot read
+      # at once: the one that reads is woken by the end of the socket.
+      @socket.close unless @socket.closed?
+    else
+      @connection.close unless @connection.closed? || @socket.closed?
+    end
+  end
+end
+
+private def failed(error : TlsError) : MqttError | Cancelled
+  return Cancelled.new if error.cancelled?
+  MqttError.new(error.timed_out? ? ErrorKind::Timeout : ErrorKind::Connection, error.message)
+end
