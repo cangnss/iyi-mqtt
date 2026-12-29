@@ -36,17 +36,25 @@ class Broker:
         self.file = folder / f"{self.port}.conf"
         self.file.write_text("\n".join([f"listener {self.port} 127.0.0.1", "persistence true", f"persistence_location {folder}/",
                                         f"persistence_file {self.port}.db", "max_queued_messages 0", "user root", *lines]) + "\n")
+        # Ubuntu 26.04 lets /usr/sbin/mosquitto read its settings from
+        # /etc/mosquitto alone. The rule is for that path, so a copy of the
+        # program may read those here.
+        self.program = folder / "mosquitto"
+        if not self.program.exists():
+            shutil.copy(BROKER, self.program)
+        self.log = folder / f"{self.port}.log"
         self.start()
 
     def start(self):
-        self.process = subprocess.Popen([BROKER, "-c", str(self.file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with self.log.open("a") as log:
+            self.process = subprocess.Popen([self.program, "-c", str(self.file)], stdout=log, stderr=log)
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
                 return
             except OSError:
                 time.sleep(0.05)
-        raise SystemExit("mosquitto did not start")
+        raise SystemExit(f"mosquitto did not start:\n{self.log.read_text()}")
 
     def stop(self):
         self.process.terminate()
