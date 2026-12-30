@@ -122,11 +122,25 @@ class WebStream < ByteStream
   end
 
   def read(buffer : Bytes, ms : Int32) : Int32 | MqttError | Cancelled
+    deadline = Time.monotonic.total_milliseconds + ms
+    frames = 0
+    left = ms
+    # Pings and empty frames do not make the wait longer, nor take the thread
+    # from the other tasks when they do not end.
     while @left == 0_i64
       return 0 if @ended
+      if frames > 0 && ms >= 0
+        left = (deadline - Time.monotonic.total_milliseconds).to_i32
+        return MqttError.new(ErrorKind::Timeout, "nothing but empty WebSocket frames came") if left < 1
+      end
+      frames += 1
+      if frames % 64 == 0
+        slept = sleep(1)
+        return slept if slept.is_a?(Cancelled)
+      end
       # Only the first byte is waited for as told; a frame's head comes whole.
       head = Bytes.new(2)
-      got = @stream.read(head[0, 1], ms)!
+      got = @stream.read(head[0, 1], left)!
       return 0 if got == 0
       fill(head, 1)!
       size = (head[1] & 127_u8).to_i64
@@ -147,7 +161,8 @@ class WebStream < ByteStream
         fill(body, 0)!
         if head[0] & 15_u8 == 8_u8
           @ended = true
-          send(8, body, 1000)
+          # Not into the middle of a frame on its way out.
+          send(8, body, 1000) unless @writing
           return 0
         end
         answer(body)! if head[0] & 15_u8 == 9_u8
@@ -155,7 +170,7 @@ class WebStream < ByteStream
       end
     end
     most = @left < buffer.size.to_i64 ? @left.to_i32 : buffer.size
-    got = @stream.read(buffer[0, most], ms)!
+    got = @stream.read(buffer[0, most], left)!
     @left -= got.to_i64
     got
   end
@@ -185,6 +200,11 @@ class WebStream < ByteStream
   end
 
   def write(bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+    # The answer to a ping may be on its way out: one frame after the other.
+    while @writing
+      slept = sleep(1)
+      return slept if slept.is_a?(Cancelled)
+    end
     send(2, bytes, ms)!
     if (pong = @pong)
       @pong = nil

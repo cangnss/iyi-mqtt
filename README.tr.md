@@ -175,6 +175,8 @@ Broker'ın sertifikası her zaman denetlenir. Kendi sertifikanı nasıl kullanac
 
 **TLS olmadan parola da mesajlar da okunabilir gider.** Güvendiğin ağın dışına çıkan her yerde TLS kullan.
 
+Mesajın içeriği, gönderen ne yazdıysa odur: kullanmadan, terminale basmadan ya da bir sayfaya koymadan önce denetle. Programın meşgulken bellekte en çok 1000 mesaj ya da 64 MB bekler (`MqttClient.new` içindeki `max_waiting` ve `max_waiting_bytes`), gerisi broker'da durur. `on_change` yeniden bağlandığını söyledikten sonra, broker'ın artık kabul etmediği her abonelik için bir kez daha çağrılır.
+
 ## WebSocket üzerinden
 
 Yalnızca web trafiğine izin veren ağlar için:

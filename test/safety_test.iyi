@@ -1,0 +1,231 @@
+# What a broker, or whoever may publish to it, could do to this program.
+module test/safety_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+import std/time::{Time}
+import std/websocket::{WebSocket}
+import client::{MqttClient}
+import packets::{Message, MqttError, Version, printable}
+import stream::{ByteStream, Dialer, TcpDialer}
+import test/guest::{Guest, with_broker}
+import web::{WebDialer}
+
+def ms : Float64
+  Time.monotonic.total_milliseconds
+end
+
+def bytes_of(numbers : Array(Int32)) : Bytes
+  Bytes.new(numbers.size) { |i| numbers[i].to_u8 }
+end
+
+# A message of *size* bytes to `a`, QoS 0.
+def message(size : Int32) : Bytes
+  rest = size + 3
+  head = [0x30]
+  while rest > 127
+    head << (rest % 128 | 128)
+    rest = rest // 128
+  end
+  head << rest << 0 << 1 << 97
+  Bytes.new(head.size + size) { |i| i < head.size ? head[i].to_u8 : 120_u8 }
+end
+
+# A client, and a broker that greets and then sends what the block writes.
+def flooded(client : Int32 -> MqttClient, talk : IyiSocket -> _, &block : MqttClient -> _) : Nil
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) do
+      socket = listener.accept
+      if socket.is_a?(IyiSocket)
+        socket.read(4096)
+        socket.write(bytes_of([0x20, 2, 0, 0]))
+        talk.call(socket)
+        sleep(5000)
+        socket.close
+      end
+      0
+    end
+    client.call(listener.local_port).run(&block).or_panic
+    listener.close
+    g.cancel_children
+    0
+  end
+end
+
+test "the broker's words cannot forge a line of a log" do
+  broker = ->(guest : Guest, _count : Int32) do
+    guest.next
+    # Not authorized, because of "a", a line break and "b".
+    guest.say("20090087061f0003610a62")
+    nil
+  end
+  with_broker(broker) do |port|
+    error = assert_error(MqttError) { MqttClient.open("127.0.0.1", port, version: Version::V5, timeout_ms: 500) { |_| nil } }
+    assert !error.message.includes?("\n")
+  end
+  assert_eq "a b  c", printable("a\nb\r\ec")
+  assert_eq "Sıcaklık 41,5 °C", printable("Sıcaklık 41,5 °C")
+  assert_eq "a [2J", printable("a\e[2J")
+end
+
+test "a large message does not make the small ones after it slow" do
+  talk = ->(socket : IyiSocket) do
+    socket.write(message(900000))
+    one = message(1)
+    many = Bytes.new(one.size * 5000) { |i| one[i % one.size] }
+    20.times { socket.write(many) }
+    nil
+  end
+  flooded(->(port : Int32) { MqttClient.new(TcpDialer.new("127.0.0.1", port), timeout_ms: 5000) }, talk) do |client|
+    began = ms
+    100001.times { assert client.receive(5000).is_a?(Message) }
+    # Two minutes before, a tenth of a second now.
+    assert ms - began < 10000, "it took #{(ms - began).to_i32} ms"
+  end
+end
+
+test "waiting messages take no more memory than they are allowed" do
+  talk = ->(socket : IyiSocket) do
+    one = message(100000)
+    20.times { break unless socket.write(one).is_a?(Int32) }
+    nil
+  end
+  flooded(->(port : Int32) { MqttClient.new(TcpDialer.new("127.0.0.1", port), timeout_ms: 5000, max_waiting_bytes: 300000_i64) }, talk) do |client|
+    sleep(300)
+    assert_eq 2, client.waiting
+    # None is lost: they waited at the broker.
+    20.times { assert client.receive(5000).is_a?(Message) }
+    # One that is too large alone comes all the same.
+  end
+  flooded(->(port : Int32) { MqttClient.new(TcpDialer.new("127.0.0.1", port), timeout_ms: 5000, max_waiting_bytes: 1_i64) }, talk) do |client|
+    20.times { assert client.receive(5000).is_a?(Message) }
+  end
+end
+
+test "a subscription the broker does not take any more is said" do
+  broker = ->(guest : Guest, count : Int32) do
+    guest.welcome
+    if count == 1
+      guest.next
+      guest.say("9003000100")
+      sleep(20)
+    else
+      asked = guest.next || "8200000000"
+      guest.say("9003#{asked[4, 4]}80")
+      guest.serve
+    end
+    nil
+  end
+  with_broker(broker) do |port|
+    client = MqttClient.new(TcpDialer.new("127.0.0.1", port), timeout_ms: 1000, max_pause_ms: 50)
+    said = [] of Int32
+    client.on_change = ->(why : MqttError?) { said << (why.nil? ? 0 : why.code == 0 ? 1 : why.code); nil }
+    client.run do |open|
+      open.subscribe("a").or_panic
+      2000.times { said.size < 3 ? sleep(1) : break }
+    end.or_panic
+    assert_eq [1, 0, 128], said
+  end
+end
+
+# A WebSocket whose other end is `gone`: a ping comes in, and what goes out
+# takes its time, in two halves.
+class SlowStream < ByteStream
+  @gone : Array(UInt8)
+  @coming : Array(UInt8)
+
+  def initialize(@gone : Array(UInt8))
+    @coming = [] of UInt8
+  end
+
+  def read(buffer : Bytes, ms : Int32) : Int32 | MqttError | Cancelled
+    if @coming.empty?
+      sleep(100)
+      return 0
+    end
+    buffer[0] = @coming.shift
+    1
+  end
+
+  def write(bytes : Bytes, ms : Int32) : Nil | MqttError | Cancelled
+    text = String.new(bytes.to_a)
+    if text.starts_with?("GET")
+      key = text.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0]
+      "HTTP/1.1 101 x\r\nSec-WebSocket-Accept: #{WebSocket.accept(key)}\r\n\r\n".each_byte { |byte| @coming << byte }
+      [0x89_u8, 2_u8, 104_u8, 105_u8].each { |byte| @coming << byte }
+      return nil
+    end
+    half = bytes.size // 2
+    half.times { |i| @gone << bytes[i] }
+    sleep(20)
+    (bytes.size - half).times { |i| @gone << bytes[half + i] }
+    nil
+  end
+
+  def close : Nil
+  end
+end
+
+class SlowDialer < Dialer
+  def initialize(@stream : SlowStream)
+  end
+
+  def host : String
+    "slow"
+  end
+
+  def port : Int32
+    1
+  end
+
+  def name : String
+    "slow"
+  end
+
+  def dial(ms : Int32) : ByteStream | MqttError | Cancelled
+    @stream
+  end
+end
+
+test "the answer to a ping and a packet do not get into each other" do
+  gone = [] of UInt8
+  stream = WebDialer.new(SlowDialer.new(SlowStream.new(gone))).dial(1000).as(ByteStream)
+  group do |g|
+    g.spawn(unit: :same) { stream.read(Bytes.new(10), 200); 0 }
+    g.spawn(unit: :same) { sleep(5); stream.write(bytes_of([0xC0, 0]), 1000); 0 }
+    0
+  end
+  assert_eq 16, gone.size
+  # Two whole frames: a pong with "hi", then the packet.
+  assert_eq [0x8A_u8, 0x82_u8, 0x82_u8, 0x82_u8], [gone[0], gone[1], gone[8], gone[9]]
+  assert_eq [104_u8, 105_u8], [gone[6] ^ gone[2], gone[7] ^ gone[3]]
+  assert_eq [0xC0_u8, 0_u8], [gone[14] ^ gone[10], gone[15] ^ gone[11]]
+end
+
+test "empty WebSocket frames do not make the wait for an answer longer" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) do
+      socket = listener.accept
+      if socket.is_a?(IyiSocket)
+        asked = socket.read(4096)
+        key = asked.is_a?(String) ? asked.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0] : ""
+        socket.write("HTTP/1.1 101 x\r\nSec-WebSocket-Accept: #{WebSocket.accept(key)}\r\n\r\n")
+        200.times do
+          break unless socket.write(bytes_of([0x82, 0])).is_a?(Int32)
+          sleep(20)
+        end
+        socket.close
+      end
+      0
+    end
+    began = ms
+    assert_error(MqttError) { MqttClient.new(WebDialer.new(TcpDialer.new("127.0.0.1", listener.local_port)), timeout_ms: 300).run { |_| nil } }
+    assert ms - began < 2000, "it took #{(ms - began).to_i32} ms"
+    listener.close
+    0
+  end
+end

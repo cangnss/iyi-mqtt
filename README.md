@@ -175,6 +175,8 @@ The broker's certificate is always checked. `tls.iyi` says how to trust your own
 
 **Without TLS the password and every message travel readable.** Use it wherever the way leaves a network you trust.
 
+A payload is whatever its sender wrote: check it before you use it, and before you print it on a terminal or put it on a page. While your program is busy, at most 1000 messages or 64 MB wait in memory (`max_waiting`, `max_waiting_bytes` of `MqttClient.new`), and the rest at the broker. After `on_change` said that the connection is there again, it is called once more for each subscription the broker does not take any more.
+
 ## Through a WebSocket
 
 For networks that let only the web through:

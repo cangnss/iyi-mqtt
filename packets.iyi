@@ -48,8 +48,25 @@ pub struct MqttError
   # standard's reason codes, 128 and up.
   getter code : Int32
 
-  def initialize(@kind : ErrorKind, @reason : String, @code : Int32 = 0)
+  # Some of the words are the broker's own: no line breaks or other control
+  # characters, or a broker could forge lines of a log.
+  def initialize(@kind : ErrorKind, reason : String, @code : Int32 = 0)
+    @reason = printable(reason)
   end
+end
+
+# *text* with a space for every control character.
+pub def printable(text : String) : String
+  text.each_byte { |byte| return clean(text) if byte < 32_u8 || byte >= 127_u8 }
+  text
+end
+
+def clean(text : String) : String
+  text.chars.map { |char| control?(char) ? ' ' : char }.join
+end
+
+def control?(char : Char) : Bool
+  char.ord < 32 || (char.ord >= 127 && char.ord < 160) || char.ord == 0x2028 || char.ord == 0x2029
 end
 
 impl Error for MqttError

@@ -8,11 +8,12 @@ import std/env::{ENV}
 import std/file::{File, IOError}
 import std/int
 import std/option_parser::{OptionParser}
+import std/term::{Term}
 import std/text
 import std/tls::{TlsConfig, TlsIdentity}
 import std/x509::{Certificate}
 import client::{MqttClient}
-import packets::{Message, MqttError, Version}
+import packets::{Message, MqttError, Version, printable}
 import outbox::{MqttOutbox}
 import stream::{Dialer, TcpDialer}
 import tls::{TlsDialer}
@@ -106,7 +107,7 @@ stop("--web is a path that starts with /") if web != "" && !web.starts_with?("/"
 stop("--outbox is for pub with --qos 1 or 2") if outbox != "" && (words[0] != "pub" || level == 0)
 dialer = WebDialer.new(dialer, web) if web != ""
 client = MqttClient.new(dialer, version: five ? Version::V5 : Version::V311, outbox: outbox == "" ? MqttOutbox.new : MqttOutbox.new(outbox), client_id: id == "" ? nil : id, username: user == "" ? nil : user, password: user == "" ? nil : ENV["MQTT_PASSWORD"]?)
-client.on_refused = ->(message : Message, why : MqttError) { STDERR.puts "#{message.topic}: #{why.message}"; nil }
+client.on_refused = ->(message : Message, why : MqttError) { STDERR.puts "#{printable(message.topic)}: #{why.message}"; nil }
 client.on_change = ->(why : MqttError?) { STDERR.puts(why.nil? ? "mqtt: connected again" : why.message); nil }
 failure = nil.as(String?)
 case words[0]
@@ -129,7 +130,9 @@ when "sub"
     else
       seen = 0
       open.each do |message|
-        puts "#{message.topic}\t#{message.text}"
+        # Whoever may publish could otherwise steer the terminal with control
+        # characters. A file or another program gets every byte.
+        puts Term.tty?(1) ? "#{printable(message.topic)}\t#{printable(message.text)}" : "#{message.topic}\t#{message.text}"
         STDOUT.flush
         seen += 1
         break if seen == most

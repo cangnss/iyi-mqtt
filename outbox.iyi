@@ -45,6 +45,8 @@ pub class MqttOutbox
   @lock : FileIO?
   @written : Int64
   @live : Int64
+  # Whether a record may be in the file half: nothing after it would be read.
+  @torn : Bool
   @sizes : Hash(Int64, Int64)
 
   def initialize(@path : String? = nil, *, @max : Int32 = 100000)
@@ -55,6 +57,7 @@ pub class MqttOutbox
     @lock = nil
     @written = 0_i64
     @live = 0_i64
+    @torn = false
     @sizes = {} of Int64 => Int64
   end
 
@@ -83,7 +86,7 @@ pub class MqttOutbox
   end
 
   def close : Nil
-    [@file, @lock].each { |one| one.close if one }
+    [@file, @lock].each { |one| one.close? if one }
     @file = nil
     @lock = nil
   end
@@ -126,10 +129,23 @@ pub class MqttOutbox
   private def keep(record : Array(UInt8), sync : Bool) : Nil | MqttError
     file = @file
     return @path.nil? ? nil : MqttError.new(ErrorKind::Storage, "#{@path} is not open") if file.nil?
+    if @torn
+      # The disk was full, say. The file is written anew first, without the
+      # half record, or this one would be lost behind it.
+      renew(@path || "")!
+      file = @file
+      return MqttError.new(ErrorKind::Storage, "#{@path} is not open") if file.nil?
+    end
     failed = file.write?(record.to_unsafe, record.size) || file.flush?
-    return trouble(failed) unless failed.nil?
+    unless failed.nil?
+      @torn = true
+      return trouble(failed)
+    end
     @written += record.size.to_i64
-    sync ? synced(file) : nil
+    return nil unless sync
+    problem = synced(file)
+    @torn = true unless problem.nil?
+    problem
   end
 
   private def synced(file : FileIO) : Nil | MqttError
@@ -171,17 +187,32 @@ pub class MqttOutbox
     problem = failed.nil? ? synced(file) : trouble(failed)
     file.close
     return problem unless problem.nil?
+    # What it could not write before it cannot write now either.
     if (old = @file)
-      old.close
+      old.close?
     end
     @file = nil
     File.rename(fresh, path)
+    settle_name(path)
     opened = File.open?(path, "a", perm: 0o600)
     return trouble(opened) if opened.is_a?(IOError)
     @file = opened
     @written = size
     @live = size
+    @torn = false
     nil
+  end
+
+  # Has the new name of the file put on the disk too, where the system does
+  # that: after a power cut the old one could be there otherwise.
+  private def settle_name(path : String) : Nil
+    {% unless flag?(:win32) %}
+      slash = path.rindex("/")
+      folder = File.open?(slash.nil? ? "." : slash == 0 ? "/" : path[0, slash], "r")
+      return if folder.is_a?(IOError)
+      synced(folder)
+      folder.close?
+    {% end %}
   end
 
   private def message_record(number : Int64, message : Message) : Array(UInt8) | MqttError
@@ -212,11 +243,11 @@ pub class MqttOutbox
       return if size < 9_i64 || size > (text.bytesize - at - 8).to_i64
       return if CRC32.update(0_u32, text.to_unsafe + at + 8, size.to_i32).to_i64 != number_in(text, at + 4, 4)
       number = number_in(text, at + 9, 8)
-      if text.byte_at(at + 8) == 77_u8
+      if text.byte_at(at + 8) == 77_u8 && size > 11_i64
         start = at + 17
         packet = read_packet(Bytes.new(size.to_i32 - 9) { |i| text.byte_at(start + i) }, Version::V5)
         @waiting[number] = packet.message if packet.is_a?(Publish)
-      else
+      elsif text.byte_at(at + 8) == 68_u8
         @waiting.delete(number)
       end
       @last = number if number > @last

@@ -87,8 +87,10 @@ class Pending
   property failure : MqttError?
   # Which message of the outbox it is, 0 for none.
   getter queued : Int64
+  # Whether it makes a subscription again, which nobody waits for.
+  getter again : Bool
 
-  def initialize(@kind : AckKind, @packet : Bytes, @queued : Int64 = 0_i64)
+  def initialize(@kind : AckKind, @packet : Bytes, @queued : Int64 = 0_i64, @again : Bool = false)
     @bell = Bell.new
     @received = false
     @done = false
@@ -128,7 +130,8 @@ pub class MqttClient
   getter dialer : Dialer
   getter client_id : String
   # Called with why, when the connection is lost or cannot be made again, and
-  # with nil when it is there again.
+  # with nil when it is there again. After that, once more with why for each
+  # subscription that the broker does not take any more.
   property on_change : Proc(MqttError?, Nil)?
   # Called with a message of the outbox that the broker refused, and why. It
   # is not tried again.
@@ -143,10 +146,13 @@ pub class MqttClient
   @max_pause_ms : Int32
   @max_packet : Int32
   @max_waiting : Int32
+  @max_waiting_bytes : Int64
   @hello : Bytes
   @stream : ByteStream?
   @closed : Bool
+  # What came and was not looked at yet: *filled* bytes from *start* on.
   @buffer : Bytes
+  @start : Int32
   @filled : Int32
   @last_id : Int32
   @pending : Hash(Int32, Pending)
@@ -168,6 +174,9 @@ pub class MqttClient
   # The numbers of QoS 2 messages the broker has yet to let go of.
   @held : Hash(Int32, Bool)
   @messages : Array(Message)
+  @waiting_bytes : Int64
+  # When the reading last let the other tasks run.
+  @breathed_at : Float64
   @receivers : Array(Bell)
   @room : Bell?
   @manual_ack : Bool
@@ -183,13 +192,14 @@ pub class MqttClient
   @heard_at : Float64
   @pinged_at : Float64?
 
-  def initialize(@dialer : Dialer, *, client_id : String? = nil, username : String? = nil, password : String? = nil, @clean_session : Bool = true, @keep_alive : Int32 = 60, @timeout_ms : Int32 = 10000, will : Message? = nil, @max_pause_ms : Int32 = 30000, @max_packet : Int32 = 1048576, @max_waiting : Int32 = 1000, @version : Version = Version::V311, session_expiry : Int64 = 4294967295_i64, @outbox : MqttOutbox = MqttOutbox.new, @start_offline : Bool = false, @manual_ack : Bool = false)
+  def initialize(@dialer : Dialer, *, client_id : String? = nil, username : String? = nil, password : String? = nil, @clean_session : Bool = true, @keep_alive : Int32 = 60, @timeout_ms : Int32 = 10000, will : Message? = nil, @max_pause_ms : Int32 = 30000, @max_packet : Int32 = 1048576, @max_waiting : Int32 = 1000, @max_waiting_bytes : Int64 = 67108864_i64, @version : Version = Version::V311, session_expiry : Int64 = 4294967295_i64, @outbox : MqttOutbox = MqttOutbox.new, @start_offline : Bool = false, @manual_ack : Bool = false)
     raise "a session that is to be kept needs a client_id of its own" if !@clean_session && client_id.nil?
     raise "keep_alive #{@keep_alive} is not 0 to 65535 seconds" if @keep_alive < 0 || @keep_alive > 65535
     raise "timeout #{@timeout_ms} ms is not positive" if @timeout_ms < 1
     raise "max pause #{@max_pause_ms} ms is not positive" if @max_pause_ms < 1
     raise "max packet #{@max_packet} is less than 128 bytes" if @max_packet < 128
     raise "max waiting #{@max_waiting} is not positive" if @max_waiting < 1
+    raise "max waiting bytes #{@max_waiting_bytes} is not positive" if @max_waiting_bytes < 1_i64
     @client_id = client_id || "iyi-#{Random.new.hex(8)}"
     raise "a session expiry of #{session_expiry} seconds is not 1 to 4294967295" if session_expiry < 1_i64 || session_expiry > 4294967295_i64
     # Over 3.1.1 a session that is kept is kept for good, unless the broker
@@ -214,7 +224,10 @@ pub class MqttClient
     @stream = nil
     @closed = false
     @buffer = Bytes.new(4096)
+    @start = 0
     @filled = 0
+    @breathed_at = 0.0
+    @waiting_bytes = 0_i64
     @last_id = 0
     @pending = {} of Int32 => Pending
     @subscriptions = {} of String => Wish
@@ -500,6 +513,7 @@ pub class MqttClient
       @receivers.delete(bell) unless rung
     end
     message = @messages.shift
+    @waiting_bytes -= message.payload.size.to_i64 + message.topic.bytesize
     if (room = @room)
       @room = nil
       room.ring
@@ -651,6 +665,7 @@ pub class MqttClient
   # client.
   private def connect : Bool | MqttError | Cancelled
     stream = @dialer.dial(@timeout_ms)!
+    @start = 0
     @filled = 0
     deadline = now + @timeout_ms
     greeted = greet(stream, deadline)
@@ -707,30 +722,25 @@ pub class MqttClient
   # The next packet, whole. A *deadline* of nil waits without limit.
   private def next_packet(stream : ByteStream, deadline : Float64?) : Connack | Publish | Ack | Pingresp | Goodbye | MqttError | Cancelled
     while true
-      size = packet_size(@buffer, @filled)!
+      size = packet_size(@buffer[@start, @filled], @filled)!
       unless size.nil?
         return nonsense("a packet of #{size} bytes, more than the #{@max_packet} of max_packet") if size > @max_packet
         if @filled >= size
-          packet = read_packet(Bytes.new(size) { |i| @buffer[i] }, @version)
+          from = @start
+          packet = read_packet(Bytes.new(size) { |i| @buffer[from + i] }, @version)
           @filled -= size
-          index = 0
-          while index < @filled
-            @buffer[index] = @buffer[size + index]
-            index += 1
-          end
+          @start = @filled == 0 ? 0 : from + size
           return packet
         end
-        if size > @buffer.size
-          old = @buffer
-          @buffer = Bytes.new(size) { |i| i < @filled ? old[i] : 0_u8 }
-        end
       end
+      make_room(size || 0)
       left = -1
       if deadline
         left = (deadline - now).to_i32
         return MqttError.new(ErrorKind::Timeout, "no answer from #{@dialer.name} within #{@timeout_ms} ms") if left < 1
       end
-      got = stream.read(@buffer[@filled, @buffer.size - @filled], left)
+      from = @start + @filled
+      got = stream.read(@buffer[from, @buffer.size - from], left)
       if got.is_a?(MqttError)
         # A stream may stop waiting now and then.
         next if got.kind == ErrorKind::Timeout
@@ -741,6 +751,25 @@ pub class MqttClient
       @filled += got
       @heard_at = now
     end
+  end
+
+  # Makes room in the buffer for a packet of *size* bytes, and for one more
+  # byte in any case. What is there moves to the front only when the end is
+  # reached: after every packet, it would take ever longer the more there is.
+  private def make_room(size : Int32) : Nil
+    return if @start + size <= @buffer.size && @start + @filled < @buffer.size
+    from = @start
+    if size > @buffer.size
+      old = @buffer
+      @buffer = Bytes.new(size) { |i| i < @filled ? old[from + i] : 0_u8 }
+    else
+      index = 0
+      while index < @filled
+        @buffer[index] = @buffer[from + index]
+        index += 1
+      end
+    end
+    @start = 0
   end
 
   # Reads until the client is closed, and connects again when it has to.
@@ -805,7 +834,7 @@ pub class MqttClient
         return if id.is_a?(MqttError)
         packet = subscribe_packet(id, filter, wish.qos, @version, no_local: wish.no_local, no_retained: wish.no_retained)
         next if packet.is_a?(MqttError)
-        @pending[id] = Pending.new(AckKind::Suback, packet)
+        @pending[id] = Pending.new(AckKind::Suback, packet, again: true)
         return unless write(packet).nil?
       end
     end
@@ -832,6 +861,12 @@ pub class MqttClient
   # Handles what the broker sends, until something goes wrong.
   private def converse(stream : ByteStream) : MqttError | Cancelled
     while true
+      # A broker that never stops would leave the other tasks no time.
+      if now - @breathed_at > 5.0
+        slept = sleep(1)
+        return slept if slept.is_a?(Cancelled)
+        @breathed_at = now
+      end
       packet = next_packet(stream, nil)
       case packet
       in Publish              then take(packet)
@@ -859,12 +894,14 @@ pub class MqttClient
   # Puts *message* where `receive` finds it; false when the client ends first.
   private def keep(message : Message) : Bool
     # A program that is slower than its messages holds the broker back.
-    while @messages.size >= @max_waiting && !@closed
+    size = message.payload.size.to_i64 + message.topic.bytesize
+    while !@messages.empty? && (@messages.size >= @max_waiting || @waiting_bytes + size > @max_waiting_bytes) && !@closed
       room = Bell.new
       @room = room
       return false if room.wait(-1).is_a?(Cancelled)
     end
     @messages << message
+    @waiting_bytes += size
     call_receiver
     true
   end
@@ -980,6 +1017,8 @@ pub class MqttClient
       pending.done = true
       pending.bell.ring
       settle_queued(pending.queued, failure) if pending.queued > 0_i64
+      # Nobody waits for it, and no message would come any more.
+      changed(failure) if failure && pending.again
     end
     release(id)
   end
