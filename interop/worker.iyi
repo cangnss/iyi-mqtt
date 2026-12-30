@@ -83,6 +83,21 @@ when "queue"
     end
     client.flush(20000)
   end.or_panic
+when "keep"
+  # Writes each number to a file before it confirms it; is killed on the way.
+  # keep PORT FILE VERSION QOS [auto]
+  version = Program.args[3] == "5" ? Version::V5 : Version::V311
+  MqttClient.open("127.0.0.1", port, client_id: "keeper", clean_session: false, max_pause_ms: 100, version: version, manual_ack: Program.args[5]?.nil?) do |client|
+    client.subscribe("backlog", qos: Program.args[4].to_i).or_panic
+    File.open(Program.args[2], "a") do |file|
+      while (message = client.receive(3000).or_panic)
+        break unless message.is_a?(Message)
+        file.puts message.text
+        file.flush
+        client.ack(message)
+      end
+    end
+  end.or_panic
 when "ask"
   # A question over MQTT 5, answered by Paho.
   MqttClient.open("127.0.0.1", port, version: Version::V5) do |client|

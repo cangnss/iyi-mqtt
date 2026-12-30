@@ -22,6 +22,8 @@
 #
 # A message that came is confirmed to the broker when it is in this program's
 # memory. One the program had not taken with `receive` when it ended is lost.
+# With `manual_ack: true` the program confirms each itself, with `ack`, when it
+# is through with it; what it had not confirmed the broker sends again.
 #
 # `publish` waits for the broker. A program that has to go on whether there is
 # a connection or not hands its messages to `queue` instead, which answers at
@@ -105,6 +107,20 @@ struct Wish
   end
 end
 
+# A message that came and is not confirmed yet, with `manual_ack`.
+class Receipt
+  getter message : Message
+  # Its number at the broker, and the connection it came on last.
+  getter id : Int32
+  property stream : ByteStream?
+  # The program is through with it.
+  property done : Bool
+
+  def initialize(@message : Message, @id : Int32, @stream : ByteStream?)
+    @done = false
+  end
+end
+
 # How many messages of the outbox are on their way at once.
 WINDOW = 50
 
@@ -154,13 +170,20 @@ pub class MqttClient
   @messages : Array(Message)
   @receivers : Array(Bell)
   @room : Bell?
+  @manual_ack : Bool
+  # In the order they came, by `Message#receipt`.
+  @receipts : Hash(Int64, Receipt)
+  # And by their number at the broker.
+  @receipt_of : Hash(Int32, Int64)
+  @last_receipt : Int64
+  @confirmer : Bell?
   @writing : Bool
   @writers : Array(Bell)
   @sent_at : Float64
   @heard_at : Float64
   @pinged_at : Float64?
 
-  def initialize(@dialer : Dialer, *, client_id : String? = nil, username : String? = nil, password : String? = nil, @clean_session : Bool = true, @keep_alive : Int32 = 60, @timeout_ms : Int32 = 10000, will : Message? = nil, @max_pause_ms : Int32 = 30000, @max_packet : Int32 = 1048576, @max_waiting : Int32 = 1000, @version : Version = Version::V311, session_expiry : Int64 = 4294967295_i64, @outbox : MqttOutbox = MqttOutbox.new, @start_offline : Bool = false)
+  def initialize(@dialer : Dialer, *, client_id : String? = nil, username : String? = nil, password : String? = nil, @clean_session : Bool = true, @keep_alive : Int32 = 60, @timeout_ms : Int32 = 10000, will : Message? = nil, @max_pause_ms : Int32 = 30000, @max_packet : Int32 = 1048576, @max_waiting : Int32 = 1000, @version : Version = Version::V311, session_expiry : Int64 = 4294967295_i64, @outbox : MqttOutbox = MqttOutbox.new, @start_offline : Bool = false, @manual_ack : Bool = false)
     raise "a session that is to be kept needs a client_id of its own" if !@clean_session && client_id.nil?
     raise "keep_alive #{@keep_alive} is not 0 to 65535 seconds" if @keep_alive < 0 || @keep_alive > 65535
     raise "timeout #{@timeout_ms} ms is not positive" if @timeout_ms < 1
@@ -199,6 +222,10 @@ pub class MqttClient
     @messages = [] of Message
     @receivers = [] of Bell
     @room = nil
+    @receipts = {} of Int64 => Receipt
+    @receipt_of = {} of Int32 => Int64
+    @last_receipt = 0_i64
+    @confirmer = nil
     @writing = false
     @writers = [] of Bell
     @sent_at = 0.0
@@ -207,9 +234,9 @@ pub class MqttClient
   end
 
   # Runs the block with a client connected to the broker *host*, plain TCP.
-  def self.open(host : String, port : Int32 = 1883, *, client_id : String? = nil, username : String? = nil, password : String? = nil, clean_session : Bool = true, keep_alive : Int32 = 60, timeout_ms : Int32 = 10000, will : Message? = nil, max_pause_ms : Int32 = 30000, version : Version = Version::V311, outbox : MqttOutbox = MqttOutbox.new, start_offline : Bool = false, &block : MqttClient -> _) : Nil | MqttError | Cancelled
+  def self.open(host : String, port : Int32 = 1883, *, client_id : String? = nil, username : String? = nil, password : String? = nil, clean_session : Bool = true, keep_alive : Int32 = 60, timeout_ms : Int32 = 10000, will : Message? = nil, max_pause_ms : Int32 = 30000, version : Version = Version::V311, outbox : MqttOutbox = MqttOutbox.new, start_offline : Bool = false, manual_ack : Bool = false, &block : MqttClient -> _) : Nil | MqttError | Cancelled
     new(TcpDialer.new(host, port), client_id: client_id, username: username, password: password, clean_session: clean_session,
-      keep_alive: keep_alive, timeout_ms: timeout_ms, will: will, max_pause_ms: max_pause_ms, version: version, outbox: outbox, start_offline: start_offline).run(&block)
+      keep_alive: keep_alive, timeout_ms: timeout_ms, will: will, max_pause_ms: max_pause_ms, version: version, outbox: outbox, start_offline: start_offline, manual_ack: manual_ack).run(&block)
   end
 
   # Connects, runs the block, and closes. A client runs once.
@@ -243,8 +270,13 @@ pub class MqttClient
         send_queued
         0
       end
+      g.spawn(unit: :same) do
+        send_acks
+        0
+      end if @manual_ack
       block.call(self)
       flush(@timeout_ms) if connected?
+      settle_acks
       finish
       g.cancel_children
       0
@@ -474,6 +506,29 @@ pub class MqttClient
     end
     call_receiver unless @messages.empty?
     message
+  end
+
+  # With `manual_ack: true`, says that the program is through with *message*:
+  # it is written down, or passed on. Until then the broker keeps it, and sends
+  # it again when the connection or this program was lost before: with a
+  # `client_id` of its own and `clean_session: false`.
+  #
+  # Any task may confirm any message, in any order. MQTT wants the broker told
+  # in the order they came, so one confirmed early waits for those before it,
+  # and the broker, which has only so many on their way at once, for a message
+  # that is never confirmed.
+  #
+  # Does not wait for the broker. A message of QoS 0, and one confirmed before, needs
+  # nothing.
+  def ack(message : Message) : Nil
+    receipt = @receipts[message.receipt]?
+    return if receipt.nil?
+    receipt.done = true
+    call_confirmer
+    # Lets it go out now: a program that finds one message after another would
+    # not stop before the last, and get them all again if it ended there.
+    sleep(0)
+    nil
   end
 
   # Calls the block with every message, until the client is closed or the task
@@ -742,6 +797,9 @@ pub class MqttClient
     left.each { |id, pending| @owed[id] = true if pending.kind == AckKind::Puback || pending.kind == AckKind::Pubcomp }
     unless known
       @held.clear
+      # Nor does it know the messages it had sent; those here are the last.
+      @receipts.clear
+      @receipt_of.clear
       @subscriptions.to_a.each do |filter, wish|
         id = next_id
         return if id.is_a?(MqttError)
@@ -789,18 +847,100 @@ pub class MqttClient
 
   private def take(publish : Publish) : Nil
     qos = publish.message.qos
-    unless qos == 2 && @held.has_key?(publish.id)
-      # A program that is slower than its messages holds the broker back.
-      while @messages.size >= @max_waiting && !@closed
-        room = Bell.new
-        @room = room
-        return if room.wait(-1).is_a?(Cancelled)
-      end
-      @messages << publish.message
-      call_receiver
+    if @manual_ack && qos > 0
+      return if expect(publish)
+    elsif qos != 2 || !@held.has_key?(publish.id)
+      return unless keep(publish.message)
       @held[publish.id] = true if qos == 2
     end
     write(ack_packet(qos == 1 ? AckKind::Puback : AckKind::Pubrec, publish.id)) if qos > 0
+  end
+
+  # Puts *message* where `receive` finds it; false when the client ends first.
+  private def keep(message : Message) : Bool
+    # A program that is slower than its messages holds the broker back.
+    while @messages.size >= @max_waiting && !@closed
+      room = Bell.new
+      @room = room
+      return false if room.wait(-1).is_a?(Cancelled)
+    end
+    @messages << message
+    call_receiver
+    true
+  end
+
+  # Keeps a message the program is to confirm. False for one it has confirmed
+  # before, which the broker only has to be told again.
+  private def expect(publish : Publish) : Bool
+    message = publish.message
+    return false if message.qos == 2 && @held.has_key?(publish.id)
+    if (number = @receipt_of[publish.id]?) && (receipt = @receipts.delete(number))
+      if publish.again && receipt.message.topic == message.topic && receipt.message.payload == message.payload
+        # The program has it already, or finds it with `receive`. It is the
+        # last now: the order is that of this connection.
+        receipt.stream = @stream
+        @receipts[number] = receipt
+        call_confirmer if receipt.done
+        return true
+      end
+    end
+    @last_receipt += 1_i64
+    @receipts[@last_receipt] = Receipt.new(message, publish.id, @stream)
+    @receipt_of[publish.id] = @last_receipt
+    keep(Message.new(message.topic, message.payload, message.qos, message.retained, message.properties, @last_receipt))
+    true
+  end
+
+  private def call_confirmer : Nil
+    if (bell = @confirmer)
+      @confirmer = nil
+      bell.ring
+    end
+  end
+
+  # The messages whose turn it is to be confirmed on this connection.
+  private def due : Array(Tuple(Int64, Receipt))
+    found = [] of Tuple(Int64, Receipt)
+    stream = @stream
+    return found if stream.nil?
+    @receipts.each do |number, receipt|
+      # One of an earlier connection comes again, or is not asked for any more.
+      next if receipt.stream != stream
+      break unless receipt.done
+      found << {number, receipt}
+    end
+    found
+  end
+
+  # Tells the broker what the program confirmed.
+  private def send_acks : Nil
+    until @closed
+      ready = due
+      if ready.empty?
+        bell = Bell.new
+        @confirmer = bell
+        return if bell.wait(-1).is_a?(Cancelled)
+        next
+      end
+      packets = ready.flat_map { |one| ack_packet(one[1].message.qos == 1 ? AckKind::Puback : AckKind::Pubrec, one[1].id).to_a }
+      # Forgotten before it is known that the broker heard: if not, the message
+      # comes again and is a new one, which is better than one taken for done.
+      ready.each do |number, receipt|
+        @receipts.delete(number)
+        @receipt_of.delete(receipt.id)
+        @held[receipt.id] = true if receipt.message.qos == 2
+      end
+      sent = write(Bytes.new(packets.size) { |i| packets[i] })
+      return if sent.is_a?(Cancelled)
+    end
+  end
+
+  # Before it closes: gives what was confirmed the time to go out.
+  private def settle_acks : Nil
+    deadline = now + @timeout_ms
+    until due.empty? || now > deadline
+      return if sleep(1).is_a?(Cancelled)
+    end
   end
 
   private def acknowledge(ack : Ack) : Nil

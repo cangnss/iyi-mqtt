@@ -202,6 +202,37 @@ with tempfile.TemporaryDirectory() as folder:
     counter.loop_stop()
     counter.disconnect()
     print(f"ok - none of {len(said)} queued messages is lost while the program is killed six times and the broker three")
+
+    # The other way round: a program that confirms what it has written down is
+    # killed while thousands wait, and the broker goes away as well.
+    for version in ("3", "5"):
+        for qos in (1, 2):
+            kept = folder / f"kept{version}{qos}"
+            keep = [worker, "keep", port, str(kept), version, str(qos)]
+            # The session begins, so that the broker keeps what comes later.
+            subprocess.run(keep, check=True, timeout=30)
+            filler = paho.Client(paho.CallbackAPIVersion.VERSION2)
+            filler.max_queued_messages_set(0)
+            filler.connect("127.0.0.1", broker.port)
+            filler.loop_start()
+            for sent in [filler.publish("backlog", str(i), qos=1) for i in range(5000)]:
+                sent.wait_for_publish(20)
+            filler.disconnect()
+            for turn in range(6):
+                keeping = subprocess.Popen(keep)
+                time.sleep(0.05 + turn * 0.02)
+                if turn % 3 == 2:
+                    broker.stop()
+                    broker.start()
+                    time.sleep(0.2)
+                keeping.kill()
+                keeping.wait()
+            at_kill = len(kept.read_text().split())
+            subprocess.run(keep, check=True, timeout=60)
+            numbers = [int(line) for line in kept.read_text().split()]
+            assert set(numbers) == set(range(5000)), (version, qos, sorted(set(range(5000)) - set(numbers))[:5])
+            twice = len(numbers) - 5000
+            print(f"ok - MQTT {version}, QoS {qos}: none of 5000 messages is lost while the program that takes them is killed six times and the broker twice ({at_kill} taken by then, {twice} came twice)")
     broker.stop()
 
     ws = free_port()

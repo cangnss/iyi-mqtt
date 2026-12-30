@@ -76,8 +76,11 @@ pub struct Message
   getter retained : Bool
   # MQTT 5 only.
   getter properties : Properties?
+  # Received with `manual_ack`: what `MqttClient#ack` knows it by, 0 for one
+  # that needs none.
+  getter receipt : Int64
 
-  def initialize(@topic : String, @payload : Bytes, @qos : Int32 = 0, @retained : Bool = false, @properties : Properties? = nil)
+  def initialize(@topic : String, @payload : Bytes, @qos : Int32 = 0, @retained : Bool = false, @properties : Properties? = nil, @receipt : Int64 = 0_i64)
   end
 
   # The payload as text. Bytes that are not UTF-8 stay as they came.
@@ -101,8 +104,10 @@ pub struct Publish
   getter message : Message
   # 0 for QoS 0, which has none.
   getter id : Int32
+  # The broker sent it before, and got no answer.
+  getter again : Bool
 
-  def initialize(@message : Message, @id : Int32)
+  def initialize(@message : Message, @id : Int32, @again : Bool = false)
   end
 end
 
@@ -516,5 +521,5 @@ private def read_publish(flags : Int32, rest : Bytes, five : Bool) : Publish | M
     end
   end
   payload = Bytes.new(rest.size - start) { |i| rest[start + i] }
-  Publish.new(Message.new(topic, payload, qos, flags & 1 == 1, properties), id)
+  Publish.new(Message.new(topic, payload, qos, flags & 1 == 1, properties), id, flags & 8 == 8)
 end

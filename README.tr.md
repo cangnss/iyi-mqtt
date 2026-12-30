@@ -104,6 +104,33 @@ Dosya adı verirsen mesaj, `queue` dönmeden önce diske yazılır; program çö
 
 Yeniden başlatmadan sonra, o sırada yolda olan bir mesaj QoS 2 ile bile iki kez ulaşabilir. Önemliyse mesaja bir numara veya saat koy. Bir dosyayı aynı anda tek program kullanabilir.
 
+### Gelen mesajı kaybetmeden almak
+
+İstemci normalde mesaj gelir gelmez onaylar. Program onunla işini bitirmeden kapanırsa mesaj kaybolur, çünkü broker onu silmiştir. `manual_ack: true` ile her mesajı, işi bitince program onaylar:
+
+```crystal
+import std/file::{File}
+import std/text
+
+def write_down(path : String) : Nil | MqttError | Cancelled
+  MqttClient.open("127.0.0.1", client_id: "recorder", clean_session: false, manual_ack: true) do |client|
+    client.subscribe("line3/pieces", qos: 1).or_panic
+    File.open(path, "a") do |file|
+      client.each do |message|
+        file.puts message.text
+        file.flush
+        client.ack(message)
+      end
+    end
+  end
+end
+```
+
+- QoS 1 veya 2 gerekir. Broker'ın mesajları saklaması için de değişmeyen bir `client_id` ve `clean_session: false` gerekir.
+- Program kapandığında onaylanmamış olanlar yeniden gelir. Bu yüzden bir mesaj QoS 2 ile bile iki kez gelebilir: program onu kaydettikten sonra, onaylamadan kapandıysa. O sırada broker da gittiyse, yolda olanların hepsi yeniden gelebilir.
+- Her mesajı onayla, işine yaramayanı da. Broker aynı anda belli sayıda mesaj gönderir (Mosquitto 20) ve bekler; hiç onaylanmayan bir mesaj sonunda gerisini durdurur.
+- Herhangi bir görev, herhangi bir sırayla onaylayabilir. Broker onayları geliş sırasıyla alır.
+
 ## Hatalar
 
 Ağ veya broker bozulduğunda program durmaz. Her metot ya değeri ya da bir `MqttError` döndürür:
@@ -220,7 +247,7 @@ iyi run mqtt.iyi -- pub plant/1/temperature 23.5 --qos 1 --host 127.0.0.1
 - MQTT 5.0'dan: konu takma adları (topic alias), abonelik numaraları ve çok adımlı giriş (AUTH).
 - Tek istekte birden çok filtre; her biri için `subscribe` çağır.
 
-Bir mesaj programın belleğine girince broker'a onaylanır. Program bittiğinde `receive` ile alınmamış olanlar kaybolur.
+[`manual_ack`](#gelen-mesajı-kaybetmeden-almak) istemezsen bir mesaj programın belleğine girince broker'a onaylanır; program kapandığında işi bitmemiş olanlar kaybolur.
 
 ## Testler
 
@@ -229,7 +256,7 @@ iyi test test/                                          # standarttaki baytlar v
 pip install paho-mqtt && python3 interop/check.py       # Mosquitto ve Paho; mosquitto ve openssl gerekir
 ```
 
-İkincisi, QoS 2 ile 400 sayı giderken Mosquitto'yu kapatıp açar ve her birinin sırayla, tam bir kez ulaştığını denetler. Ayrıca kuyruğa mesaj yazan bir programı altı kez aniden öldürür ve hiçbir mesajın kaybolmadığını denetler.
+İkincisi, QoS 2 ile 400 sayı giderken Mosquitto'yu kapatıp açar ve her birinin sırayla, tam bir kez ulaştığını denetler. Ayrıca kuyruğa mesaj yazan bir programı altı kez aniden öldürür ve hiçbir mesajın kaybolmadığını denetler. Aynısını, 5000 mesajı alıp kendisi onaylayan bir programa da yapar.
 
 ## Diğer istemcilerle karşılaştırma
 
@@ -241,6 +268,7 @@ pip install paho-mqtt && python3 interop/check.py       # Mosquitto ve Paho; mos
 | WebSocket | var | var | var |
 | Kendiliğinden yeniden bağlanma | var | var | var |
 | Onaylanmamış mesajı diskte saklama | var, `queue` ile gidenler | var | yok, yalnızca bellekte |
+| Gelen mesajı programın onaylaması | var, `manual_ack` | var | var |
 | Gerçek projelerde kullanım | henüz yok | yıllardır | yıllardır |
 
 29 Aralık 2026 itibarıyla. Düzeltmeler memnuniyetle karşılanır.
@@ -257,6 +285,8 @@ Saniyedeki 100 baytlık mesaj sayısı; Mosquitto aynı 2 çekirdekli Linux maki
 | Bellek | 14 MB | 14 MB | 116 MB |
 
 *Tek tek*: sıradaki mesaj, broker'ın onayı gelince gönderilir. *50'si aynı anda*: bunu elli görev yan yana yapar. *Gönderip alma*: mesajın ikinci bir istemciye ulaşması da sayılır.
+
+Broker'da bekleyen QoS 1 mesajlar saniyede 85.000 hızla alındı; her birini program onaylayınca 75.000 (30 Aralık 2026).
 
 MQTT 5.0 ile hız yaklaşık aynıydı. Dosyadan geçen kuyrukta hız saniyede 6.200 mesajdı; yavaş diskte çok daha az olur.
 

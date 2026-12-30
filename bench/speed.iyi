@@ -2,6 +2,8 @@
 #
 #     iyi build --release -o speed bench/speed.iyi && ./speed 1883 3
 #
+# Mosquitto needs `max_queued_messages 0`, or it throws away what waits here.
+#
 # The arguments are the port, and 5 for MQTT 5.0.
 module bench/speed
 
@@ -9,7 +11,7 @@ import std/int
 import std/time::{Time}
 import client::{MqttClient}
 import outbox::{MqttOutbox}
-import packets::{Version}
+import packets::{Message, Version}
 
 port = (Program.args[0]? || "1883").to_i
 text = "x" * 100
@@ -48,6 +50,19 @@ MqttClient.open("127.0.0.1", port, version: version) do |client|
       end
     end
   end.or_panic
+  [false, true].each do |by_hand|
+    MqttClient.open("127.0.0.1", port, version: version, manual_ack: by_hand) do |other|
+      other.subscribe("s/c", qos: 1).or_panic
+      50000.times { client.queue("s/c", text).or_panic }
+      timed("qos1 received, confirmed by #{by_hand ? "the program" : "itself"}", 50000) do
+        50000.times do
+          message = other.receive(10000).or_panic
+          raise "lost" unless message.is_a?(Message)
+          other.ack(message) if by_hand
+        end
+      end
+    end.or_panic
+  end
 end.or_panic
 
 # On the disk before `queue` answers, one after another.

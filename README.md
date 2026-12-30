@@ -104,6 +104,33 @@ With a file name, a message is on the disk before `queue` answers, and goes out 
 
 After a restart a message that was on its way may arrive twice, even with QoS 2. Put a number or a time in it if that matters. One program at a time may use a file.
 
+### Receiving without losing any
+
+By itself the client confirms a message as soon as it has come. If the program ends before it has done something with it, the message is gone: the broker has let go of it. With `manual_ack: true` the program confirms each message when it is through with it:
+
+```crystal
+import std/file::{File}
+import std/text
+
+def write_down(path : String) : Nil | MqttError | Cancelled
+  MqttClient.open("127.0.0.1", client_id: "recorder", clean_session: false, manual_ack: true) do |client|
+    client.subscribe("line3/pieces", qos: 1).or_panic
+    File.open(path, "a") do |file|
+      client.each do |message|
+        file.puts message.text
+        file.flush
+        client.ack(message)
+      end
+    end
+  end
+end
+```
+
+- It needs QoS 1 or 2, and for the broker to keep the messages, a `client_id` of its own and `clean_session: false`.
+- What was not confirmed when the program ended comes again. So a message may come twice, even with QoS 2: when the program ended between writing it down and confirming it. If the broker went away as well, that can be all that were on their way.
+- Confirm every message, also one you cannot use. The broker sends only so many at once (Mosquitto 20) and then waits; one that is never confirmed ends up stopping the rest.
+- Any task may confirm, in any order. The broker hears of them in the order they came.
+
 ## Errors
 
 Nothing raises when the network or the broker misbehaves. Every method answers its value or an `MqttError`, whose `kind` is:
@@ -220,7 +247,7 @@ The password for `--user` is read from `MQTT_PASSWORD`. `--help` lists the rest.
 - Of MQTT 5.0: topic aliases, subscription identifiers, and logging in by several steps (AUTH).
 - Several filters in one request; call `subscribe` for each.
 
-A message is confirmed to the broker once it is in this program's memory. One that was not taken with `receive` when the program ends is lost.
+Unless you ask for [`manual_ack`](#receiving-without-losing-any), a message is confirmed to the broker once it is in this program's memory, and those the program had not dealt with when it ended are lost.
 
 ## Tests
 
@@ -229,7 +256,7 @@ iyi test test/                                          # the standards' bytes, 
 pip install paho-mqtt && python3 interop/check.py       # Mosquitto and Paho; needs mosquitto and openssl
 ```
 
-The second one switches Mosquitto off and on while 400 numbers go through at QoS 2, and checks that each arrives once and in order. It also kills a program that queues messages six times without warning, and checks that none is lost.
+The second one switches Mosquitto off and on while 400 numbers go through at QoS 2, and checks that each arrives once and in order. It also kills a program that queues messages six times without warning, and checks that none is lost, and does the same to a program that takes 5000 messages and confirms them itself.
 
 ## Compared with other clients
 
@@ -241,6 +268,7 @@ The second one switches Mosquitto off and on while 400 numbers go through at QoS
 | WebSocket | yes | yes | yes |
 | Connects again by itself | yes | yes | yes |
 | Keeps unconfirmed messages on disk | yes, those of `queue` | yes | no, in memory only |
+| Lets the program confirm what it received | yes, `manual_ack` | yes | yes |
 | Used in real projects | not yet | for years | for years |
 
 As of 29 December 2026. Corrections are welcome.
@@ -257,6 +285,8 @@ Messages of 100 bytes a second, with Mosquitto on the same 2-core Linux machine,
 | Memory | 14 MB | 14 MB | 116 MB |
 
 *One at a time* waits for the broker's answer before the next message. *Fifty at a time* has fifty tasks do that side by side. *Sent and received* counts messages that have also arrived at a second client.
+
+Messages of QoS 1 waiting at the broker were received at 85 000 a second, and at 75 000 when the program confirms each itself (30 December 2026).
 
 Over MQTT 5.0 iyi-mqtt was about as fast. Messages queued through a file went at 6 200 a second there; on a slow disk it is far less.
 

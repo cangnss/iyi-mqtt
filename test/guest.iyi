@@ -1,0 +1,93 @@
+# A broker written by hand, for the tests, which misbehaves on demand.
+module test/guest
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+
+# One connection at the broker's end.
+pub class Guest
+  getter socket : IyiSocket
+  # Every packet that came, in hexadecimal.
+  getter log : Array(String)
+
+  def initialize(@socket : IyiSocket)
+    @log = [] of String
+  end
+
+  # The next packet, nil when the client has gone.
+  def next : String?
+    head = take(2)
+    return nil if head.nil?
+    size = head[1].to_i32
+    rest = size == 0 ? Bytes.new(0) : take(size)
+    return nil if rest.nil?
+    text = head.hexstring + rest.hexstring
+    @log << text
+    text
+  end
+
+  private def take(size : Int32) : Bytes?
+    bytes = Bytes.new(size)
+    filled = 0
+    while filled < size
+      got = @socket.read(bytes[filled, size - filled])
+      return nil if !got.is_a?(Int32) || got == 0
+      filled += got
+    end
+    bytes
+  end
+
+  def say(hex : String) : Nil
+    @socket.write(Bytes.new(hex.size // 2) { |i| hex[i * 2, 2].to_i(16).to_u8 })
+  end
+
+  # Takes the hello, and answers it.
+  def welcome(session : Bool = false) : Nil
+    self.next
+    say(session ? "20020100" : "20020000")
+  end
+
+  # Answers as a broker should until the client goes.
+  def serve : Nil
+    while (packet = self.next)
+      id = packet[4, 4]
+      case packet[0]
+      when '3'
+        qos = (packet[1, 1].to_i(16) >> 1) & 3
+        topic = packet[4, 4].to_i(16)
+        id = packet[8 + topic * 2, 4] if qos > 0
+        say("4002#{id}") if qos == 1
+        say("5002#{id}") if qos == 2
+      when '6' then say("7002#{id}")
+      when '8' then say("9003#{id}0#{packet[packet.size - 1, 1]}")
+      when 'a' then say("b002#{id}")
+      when 'c' then say("d000")
+      when 'e' then return
+      end
+    end
+  end
+end
+
+# Runs *broker* on every connection, with its number, and the block with the
+# port.
+pub def with_broker(broker : Proc(Guest, Int32, Nil), &block : Int32 -> _) : Nil
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) do
+      count = 0
+      until listener.closed?
+        socket = listener.accept
+        break unless socket.is_a?(IyiSocket)
+        count += 1
+        broker.call(Guest.new(socket), count)
+        socket.close unless socket.closed?
+      end
+      0
+    end
+    block.call(listener.local_port)
+    listener.close
+    0
+  end
+end
